@@ -1,0 +1,8 @@
+node_modules/
+dms-frontend/node_modules/
+dist/
+dms-frontend/dist/
+.env
+.env.*
+*.log
+.DS_Store
