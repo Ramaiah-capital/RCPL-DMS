@@ -9,12 +9,14 @@ export const ACTIONS = {
   DOWNLOAD: "download",
   OPEN: "open",
   DELETE: "delete",
+  SHARE: "share",
 };
 
 export const ACTION_META = {
   [ACTIONS.DOWNLOAD]: { label: "Downloaded", tone: "download" },
   [ACTIONS.OPEN]:     { label: "Opened Link", tone: "open" },
   [ACTIONS.DELETE]:   { label: "Deleted", tone: "delete" },
+  [ACTIONS.SHARE]:    { label: "Shared", tone: "share" },
 };
 
 // The signed-in account is kept in localStorage by App.jsx. Reading it here

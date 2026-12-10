@@ -6,7 +6,7 @@ import {
   Upload, Plus, Menu, X, Download, Eye, Pencil, Move, Trash2, FolderPlus, ChevronRight,
   File, FileSpreadsheet, Image, RefreshCw, Database, HardDrive, Tag, CheckCircle2, AlertCircle,
   Moon, Sun, MoreHorizontal, MoreVertical, ArrowLeft, Save, UploadCloud, LogOut, Lock, Mail, ScrollText,
-  Link2, ExternalLink, Users, History, CalendarDays, ShieldCheck
+  Link2, ExternalLink, Users, History, CalendarDays, ShieldCheck, Share2
 } from "lucide-react";
 import { all, put, remove, clearStore } from "./services/db";
 import { initialize, categoryDefs } from "./utils/seed";
@@ -20,6 +20,74 @@ import * as XLSX from "xlsx";
 
 const AUTH_KEY  = "dms-auth";
 const USERS_KEY = "dms-users";
+
+function askConfirm({ title = "Confirm Action", message, confirmText = "Confirm", cancelText = "Cancel", danger = false }) {
+  if (!window.__dmsOpenDialog) return Promise.resolve(false);
+  return window.__dmsOpenDialog({ type: "confirm", title, message, confirmText, cancelText, danger });
+}
+function showAlert({ title = "Notice", message, confirmText = "OK" }) {
+  if (!window.__dmsOpenDialog) return Promise.resolve();
+  return window.__dmsOpenDialog({ type: "alert", title, message, confirmText });
+}
+
+function DialogHost() {
+  const [dialog, setDialog] = useState(null);
+  useEffect(() => {
+    window.__dmsOpenDialog = (opts) => new Promise(resolve => setDialog({ ...opts, resolve }));
+    return () => { delete window.__dmsOpenDialog; };
+  }, []);
+  useEffect(() => {
+    if (!dialog) return;
+    const onKey = e => {
+      if (e.key === "Escape") {
+        dialog.resolve(false);
+        setDialog(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialog]);
+
+  if (!dialog) return null;
+  const finish = result => {
+    const res = dialog.resolve;
+    setDialog(null);
+    res(result);
+  };
+
+  return createPortal(
+    <div className="modal-backdrop" onClick={() => finish(false)}>
+      <div className="modal small-modal dialog-modal" onClick={e => e.stopPropagation()}>
+        <div className="modal-head">
+          <div className="dialog-head-wrap">
+            <span className={"dialog-badge " + (dialog.danger ? "danger-badge" : "")}><AlertCircle /></span>
+            <div><b>{dialog.title}</b></div>
+          </div>
+          <button type="button" className="icon-btn" onClick={() => finish(false)}><X /></button>
+        </div>
+        <div className="modal-body">
+          <p className="dialog-msg">{dialog.message}</p>
+          <div className="modal-actions">
+            {dialog.type === "confirm" && (
+              <button type="button" className="secondary" onClick={() => finish(false)}>
+                {dialog.cancelText || "Cancel"}
+              </button>
+            )}
+            <button
+              type="button"
+              className={dialog.danger ? "danger" : "primary"}
+              autoFocus
+              onClick={() => finish(true)}
+            >
+              {dialog.confirmText || "OK"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
 
 // Sidebar sections an employee can be given access to
 const ALL_SECTIONS = [
@@ -65,17 +133,18 @@ const DEFAULT_USERS = [
 function getUsers() {
   try {
     const stored = JSON.parse(localStorage.getItem(USERS_KEY)||"[]");
-    // merge: stored employees override defaults only for non-built-in ids
-    const builtinIds = DEFAULT_USERS.map(u=>u.id);
-    const extra = stored.filter(u=>!builtinIds.includes(u.id));
-    return [...DEFAULT_USERS, ...extra];
+    const adminIds = DEFAULT_USERS.filter(u=>u.role!=="employee").map(u=>u.id);
+    const storedMap = new Map(stored.map(u=>[u.id, u]));
+    const defaults = DEFAULT_USERS.filter(u=>u.role!=="employee" || !storedMap.has(u.id));
+    const defaultIds = new Set(defaults.map(u=>u.id));
+    const extra = stored.filter(u=>!adminIds.includes(u.id) && !defaultIds.has(u.id));
+    return [...defaults, ...extra];
   } catch { return DEFAULT_USERS; }
 }
 
 function saveUsers(users) {
-  // only persist non-default (employee) accounts
-  const builtinIds = DEFAULT_USERS.map(u=>u.id);
-  localStorage.setItem(USERS_KEY, JSON.stringify(users.filter(u=>!builtinIds.includes(u.id))));
+  const adminIds = DEFAULT_USERS.filter(u=>u.role!=="employee").map(u=>u.id);
+  localStorage.setItem(USERS_KEY, JSON.stringify(users.filter(u=>!adminIds.includes(u.id))));
 }
 
 function LoginPage({onLogin}) {
@@ -147,6 +216,7 @@ function LoginPage({onLogin}) {
 const nav = [
   {to:"/",           label:"Dashboard",      icon:LayoutDashboard, section:null},
   {to:"/search",     label:"Global Search",  icon:Search,          section:null},
+  {to:"/shared",     label:"Shared Folders", icon:Share2,          section:null},
   {to:"/category/finance",    label:"Finance",         icon:Wallet,       section:"finance"},
   {to:"/category/agreement",  label:"Agreement",       icon:ScrollText,   section:"agreement"},
   {to:"/category/bank",       label:"Bank Details",    icon:Building2,    section:"bank"},
@@ -162,14 +232,30 @@ function App() {
   });
 
   const [docs,setDocs]=useState([]), [folders,setFolders]=useState([]), [cats,setCats]=useState([]), [tags,setTags]=useState([]);
-  const [dark,setDark]=useState(localStorage.getItem("dms-theme")==="dark"), [mobile,setMobile]=useState(false);
+  const [dark,setDark]=useState(localStorage.getItem("dms-theme")==="dark"), [mobile,setMobile]=useState(false), [collapsed,setCollapsed]=useState(false);
   const [toast,setToast]=useState(null), [refresh,setRefresh]=useState(0);
 
   const loggedIn = !!currentUser;
   const isSuperAdmin = currentUser?.role==="superadmin";
   const isAdmin = currentUser?.role==="admin" || isSuperAdmin;
-  const perm = { ...(currentUser?.permissions || {}), isAdmin };
+  const perm = { ...(currentUser?.permissions || {}), isAdmin, userId: currentUser?.id };
   const navigate = useNavigate();
+
+  const accessibleDocs = useMemo(() => {
+    if (isAdmin) return docs;
+    const allowedSections = new Set(perm.sections || []);
+    const sharedFolderIds = new Set();
+    folders.forEach(f => {
+      if (Array.isArray(f.sharedWith) && f.sharedWith.includes(perm.userId)) {
+        getDescendantFolderIds(f.id, folders).forEach(id => sharedFolderIds.add(id));
+      }
+    });
+    return docs.filter(d =>
+      allowedSections.has(d.categoryId) ||
+      (Array.isArray(d.sharedWith) && d.sharedWith.includes(perm.userId)) ||
+      sharedFolderIds.has(d.subfolderId || d.folderId)
+    );
+  }, [docs, folders, isAdmin, perm.sections, perm.userId]);
 
   useEffect(()=>{
     const handleContextMenu = e => {
@@ -200,17 +286,47 @@ function App() {
   useEffect(()=>{ document.documentElement.dataset.theme=dark?"dark":"light"; localStorage.setItem("dms-theme",dark?"dark":"light") },[dark]);
   const notify=(message,type="success")=>{setToast({message,type});setTimeout(()=>setToast(null),3000)};
 
-  const logout=()=>{ localStorage.removeItem(AUTH_KEY); setCurrentUser(null); };
+  const logout=async()=>{
+    const ok = await askConfirm({ title:"Log Out", message:"Are you sure you want to log out?", confirmText:"Log Out", cancelText:"Stay Signed In", danger:true });
+    if(!ok) return;
+    localStorage.removeItem(AUTH_KEY);
+    setCurrentUser(null);
+    window.history.replaceState(null, "", "/login");
+    window.history.pushState(null, "", "/login");
+    navigate("/login", { replace: true });
+  };
 
-  if(!loggedIn) return <LoginPage onLogin={u=>{ localStorage.setItem(AUTH_KEY,JSON.stringify({id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name})); setCurrentUser({id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name}); }}/>;
+  useEffect(()=>{
+    if(loggedIn) return;
+    if(window.location.pathname!=="/login"){
+      window.history.replaceState(null, "", "/login");
+      navigate("/login", { replace: true });
+    }
+    window.history.pushState(null, "", "/login");
+    const blockBack=()=>{
+      window.history.pushState(null, "", "/login");
+      navigate("/login", { replace: true });
+    };
+    window.addEventListener("popstate", blockBack);
+    return ()=>window.removeEventListener("popstate", blockBack);
+  },[loggedIn, navigate]);
 
-  return <div className="app">
-    <Sidebar mobile={mobile} close={()=>setMobile(false)} user={currentUser} isSuperAdmin={isSuperAdmin}/>
+  if(!loggedIn) return <LoginPage onLogin={u=>{ localStorage.setItem(AUTH_KEY,JSON.stringify({id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name})); setCurrentUser({id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name}); navigate("/", { replace: true }); }}/>;
+
+  const toggleSidebar = () => {
+    if (window.innerWidth <= 800) setMobile(v => !v);
+    else setCollapsed(v => !v);
+  };
+
+  return <div className={"app"+(collapsed?" sidebar-collapsed":"")}>
+    <Sidebar mobile={mobile} close={()=>setMobile(false)} user={currentUser} isSuperAdmin={isSuperAdmin} cats={cats}/>
     {mobile && <div className="scrim" onClick={()=>setMobile(false)}/>}
     <main className="main">
       <header className="header">
-        <button className="icon-btn mobile-menu" onClick={()=>setMobile(true)}><Menu/></button>
-        <div className="header-title"><span className="eyebrow">DOCUMENT MANAGEMENT</span><strong>Enterprise DMS</strong></div>
+        <div className="header-left">
+          <button type="button" className="icon-btn mobile-menu" title="Toggle sidebar" onClick={toggleSidebar}><Menu/></button>
+          <div className="header-title"><span className="eyebrow">DOCUMENT MANAGEMENT</span><strong>Enterprise DMS</strong></div>
+        </div>
         <div className="header-actions">
           {!isAdmin && <span className="role-badge">{[perm.canUpload&&"Upload",perm.canDownload&&"Download",perm.canPreview&&"Preview"].filter(Boolean).join(" · ")||"Read Only"}</span>}
           <button className="icon-btn" title="Toggle theme" onClick={()=>setDark(!dark)}>{dark?<Sun/>:<Moon/>}</button>
@@ -219,30 +335,54 @@ function App() {
         </div>
       </header>
       <div className="page"><Routes>
-        <Route path="/" element={<Dashboard docs={docs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
-        <Route path="/search" element={<SearchPage docs={docs} folders={folders} cats={cats} tags={tags} onRefresh={reload} notify={notify} perm={perm}/>}/>
-        <Route path="/category/:categoryId" element={<CategoryPage docs={docs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
-        <Route path="/folder/:folderId" element={<FolderPage docs={docs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
-        <Route path="/document/:id" element={<DocumentPage docs={docs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
-        <Route path="/settings" element={isAdmin?<Settings docs={docs} folders={folders} onRefresh={reload} notify={notify}/>:<AccessDenied/>}/>
-        <Route path="/admin" element={isSuperAdmin?<AdminPanel notify={notify}/>:<AccessDenied/>}/>
-        <Route path="/records" element={isSuperAdmin?<RecordOfAccess refresh={refresh} onRefresh={reload} notify={notify}/>:<AccessDenied/>}/>
+        <Route path="/" element={<Dashboard docs={accessibleDocs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
+        <Route path="/search" element={<SearchPage docs={accessibleDocs} folders={folders} cats={cats} tags={tags} onRefresh={reload} notify={notify} perm={perm}/>}/>
+        <Route path="/shared" element={<SharedFoldersPage docs={accessibleDocs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
+        <Route path="/category/:categoryId" element={<CategoryPage docs={accessibleDocs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
+        <Route path="/folder/:folderId" element={<FolderPage docs={accessibleDocs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
+        <Route path="/document/:id" element={<DocumentPage docs={accessibleDocs} folders={folders} cats={cats} onRefresh={reload} notify={notify} perm={perm}/>}/>
+        <Route path="/settings" element={isAdmin?<Settings docs={docs} folders={folders} cats={cats} onRefresh={reload} notify={notify}/>:<AccessDenied/>}/>
+        <Route path="/admin" element={isSuperAdmin?<AdminPanel cats={cats} notify={notify}/>:<AccessDenied/>}/>
+        <Route path="/records" element={isSuperAdmin?<RecordOfAccess cats={cats} refresh={refresh} onRefresh={reload} notify={notify}/>:<AccessDenied/>}/>
       </Routes></div>
     </main>
     {toast && <div className={"toast "+toast.type}>{toast.type==="success"?<CheckCircle2/>:<AlertCircle/>}{toast.message}</div>}
+    <DialogHost/>
   </div>
 }
 
 function AccessDenied(){return <div className="empty"><div className="empty-icon"><Lock/></div><h3>Access Denied</h3><p>You don't have permission to view this page.</p></div>}
 
-function Sidebar({mobile,close,user,isSuperAdmin}) {
+const SECTION_ICONS = {
+  finance: Wallet,
+  agreement: ScrollText,
+  bank: Building2,
+  rbi: FileText,
+  other: Folder,
+  suresh: Folder,
+};
+
+function Sidebar({mobile,close,user,isSuperAdmin,cats=[]}) {
   const isAdminRole = user?.role==="admin"||user?.role==="superadmin";
-  const sections = isAdminRole ? ALL_SECTIONS.map(s=>s.id) : (user?.permissions?.sections || []);
-  const visibleNav = nav.filter(n=>{
-    if(n.section===null) return true;
-    if(n.section==="settings") return isAdminRole;
-    return sections.includes(n.section);
+  const allCats = cats.length ? cats : categoryDefs;
+  const defaultOrder = new Map(categoryDefs.map((c,i)=>[c.id,i]));
+  const sortedCats = [...allCats].sort((a,b)=>{
+    const ia = defaultOrder.has(a.id) ? defaultOrder.get(a.id) : 999;
+    const ib = defaultOrder.has(b.id) ? defaultOrder.get(b.id) : 999;
+    if(ia!==ib) return ia-ib;
+    return (a.createdAt||"").localeCompare(b.createdAt||"");
   });
+  const sections = isAdminRole ? sortedCats.map(c=>c.id) : (user?.permissions?.sections || []);
+  const visibleNav = [
+    ...nav.filter(n=>n.section===null),
+    ...sortedCats.filter(c=>sections.includes(c.id)).map(c=>({
+      to: `/category/${c.id}`,
+      label: c.name,
+      icon: SECTION_ICONS[c.id] || Folder,
+      section: c.id,
+    })),
+    ...(isAdminRole ? nav.filter(n=>n.section==="settings") : []),
+  ];
   return (
     <aside className={"sidebar "+(mobile?"open":"")}>
       {/* ── Brand ── */}
@@ -295,12 +435,64 @@ const fmtSize=n=>n<1024?`${n} B`:n<1048576?`${(n/1024).toFixed(1)} KB`:`${(n/104
 const fmtDate=d=>d?new Date(d).toLocaleDateString("en-IN",{day:"2-digit",month:"short",year:"numeric"}):"—";
 function Dashboard({docs,folders,cats,onRefresh,notify,perm}) {
  const count=id=>docs.filter(d=>d.categoryId===id).length;
+ const sharedFolders=useMemo(()=>folders.filter(f=>Array.isArray(f.sharedWith)&&f.sharedWith.includes(perm.userId)),[folders,perm.userId]);
  return <><PageHeading title="Dashboard" subtitle="Overview of your locally stored organizational documents">{perm.canUpload&&<UploadButton onDone={onRefresh} notify={notify}/>}</PageHeading>
  <div className="stats">{[["Total Documents",docs.length,FileText],["Finance Documents",count("finance"),Wallet],["Bank Documents",count("bank"),Building2],["RBI Circulars",count("rbi"),FileText],["Other Documents",count("other"),Folder],["Suresh Folders",count("suresh"),Folder],["Agreements",count("agreement"),ScrollText],["Total Folders",folders.length,Folder]].map(([l,v,I])=><div className="stat" key={l}><div className="stat-icon"><I/></div><div><small>{l}</small><strong>{v}</strong></div></div>)}</div>
+ {sharedFolders.length>0&&<><h2 className="section-title">Shared With Me</h2><FolderGrid folders={sharedFolders} allFolders={folders} docs={docs} onDone={onRefresh} notify={notify} perm={perm}/></>}
  <section className="panel"><div className="panel-head"><div><h2>Recent Documents</h2><p>Latest files added to this workspace</p></div><NavLink to="/search" className="text-link">View all <ChevronRight/></NavLink></div>
  {docs.length?<DocumentTable docs={[...docs].sort((a,b)=>b.uploadedAt.localeCompare(a.uploadedAt)).slice(0,8)} folders={folders} cats={cats} onRefresh={onRefresh} notify={notify} perm={perm}/>:<Empty title="No Documents" text="No documents have been uploaded yet." action={perm.canUpload&&<UploadButton compact onDone={onRefresh} notify={notify}/>}/>}</section>
  <StorageCard docs={docs}/>
  </> }
+
+function SharedFoldersPage({docs,folders,cats,onRefresh,notify,perm}) {
+  const [q,setQ]=useState("");
+  const [category,setCategory]=useState("");
+  const [kind,setKind]=useState("all");
+  const dq=useDeferredValue(q);
+
+  const sharedFolders=useMemo(()=>{
+    const base = perm.isAdmin
+      ? folders.filter(f=>Array.isArray(f.sharedWith)&&f.sharedWith.length>0)
+      : folders.filter(f=>Array.isArray(f.sharedWith)&&f.sharedWith.includes(perm.userId));
+    const x=dq.trim().toLowerCase();
+    return base.filter(f=>(!category||f.categoryId===category)&&(!x||(f.name||"").toLowerCase().includes(x)||(f.description||"").toLowerCase().includes(x)));
+  },[folders,perm.isAdmin,perm.userId,category,dq]);
+
+  const sharedDocs=useMemo(()=>{
+    const base = perm.isAdmin
+      ? docs.filter(d=>Array.isArray(d.sharedWith)&&d.sharedWith.length>0)
+      : docs.filter(d=>Array.isArray(d.sharedWith)&&d.sharedWith.includes(perm.userId));
+    const byCat = base.filter(d=>!category||d.categoryId===category);
+    return searchDocuments(byCat, dq, folders);
+  },[docs,folders,perm.isAdmin,perm.userId,category,dq]);
+
+  const showFolders = kind!=="files";
+  const showFiles   = kind!=="folders";
+  const hasFilters  = !!(q||category||kind!=="all");
+  const reset = ()=>{ setQ(""); setCategory(""); setKind("all"); };
+  const visibleFolders = showFolders ? sharedFolders : [];
+  const visibleDocs    = showFiles ? sharedDocs : [];
+
+  return <><PageHeading title="Shared Folders" subtitle={perm.isAdmin?"Folders and files you have shared with users":"Folders and files shared with you"}/>
+    <div className="search-hero"><Search/><input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search shared folders and files..." /></div>
+    <div className="filters">
+      <select value={kind} onChange={e=>setKind(e.target.value)}>
+        <option value="all">All Shared Items</option>
+        <option value="folders">Folders Only</option>
+        <option value="files">Files Only</option>
+      </select>
+      <select value={category} onChange={e=>setCategory(e.target.value)}>
+        <option value="">All Categories</option>
+        {cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+      {hasFilters&&<button className="secondary" onClick={reset}>Clear filters</button>}
+      <span className="result-count">{visibleFolders.length} folder{visibleFolders.length===1?"":"s"} · {visibleDocs.length} file{visibleDocs.length===1?"":"s"}</span>
+    </div>
+    {visibleFolders.length>0&&<><h2 className="section-title">Shared Folders</h2><FolderGrid folders={visibleFolders} allFolders={folders} docs={docs} onDone={onRefresh} notify={notify} perm={perm}/></>}
+    {visibleDocs.length>0&&<><h2 className="section-title">Shared Files</h2><section className="panel"><DocumentTable docs={visibleDocs} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/></section></>}
+    {visibleFolders.length===0&&visibleDocs.length===0&&<Empty title={hasFilters?"No matching shared items":"No Shared Folders or Files"} text={hasFilters?"Try adjusting your search or filters.":(perm.isAdmin?"Right-click any folder or file and choose Share to grant access to a user.":"No folders or files have been shared with you yet.")} action={hasFilters&&<button className="secondary" onClick={reset}>Clear filters</button>}/>}
+  </>;
+}
 
 function StorageCard({docs}) { const bytes=docs.reduce((a,d)=>a+(d.fileSize||0),0); return <div className="storage-card"><div className="storage-icon"><HardDrive/></div><div className="storage-copy"><b>Estimated storage used</b><span>{fmtSize(bytes)} across {docs.length} file{docs.length===1?"":"s"}</span></div><div className="storage-track"><i style={{width:Math.min(100,bytes/(1024*1024*1024)*100)+"%"}}/></div></div> }
 
@@ -311,7 +503,7 @@ function CategoryPage({docs,folders,cats,onRefresh,notify,perm}) {
   const [q,setQ]=useState("");
   const dq=useDeferredValue(q);
   const cat=cats.find(c=>c.id===categoryId)||categoryDefs.find(c=>c.id===categoryId);
-  const fs=folders.filter(f=>f.categoryId===categoryId&&!f.parentFolderId);
+  const fs=folders.filter(f=>f.categoryId===categoryId&&(!f.parentFolderId||(Array.isArray(f.sharedWith)&&f.sharedWith.includes(perm.userId))));
   const cd=useMemo(()=>{
     const inCat=docs.filter(d=>d.categoryId===categoryId);
     return searchDocuments(inCat, dq, folders);
@@ -375,19 +567,185 @@ function RenameModal({title,initialValue,onSave,close}) {
     e.preventDefault();
     const next=val.trim();
     if(!next) return;
+    if(!(await askConfirm({ title:"Confirm Rename", message:`Save new name "${next}"?`, confirmText:"Save" }))) return;
     setBusy(true);
     try{ await onSave(next); close(); }finally{ setBusy(false); }
   };
-  return <div className="modal-backdrop" onClick={close}><div className="modal small-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><b>{title}</b></div><button type="button" className="icon-btn" onClick={close}><X/></button></div><form className="modal-body" onSubmit={submit}><label>Name<input value={val} onChange={e=>setVal(e.target.value)} required autoFocus/></label><div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy}><Save/> {busy?"Saving…":"Save"}</button></div></form></div></div>;
+  return createPortal(<div className="modal-backdrop" onClick={close}><div className="modal small-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><b>{title}</b></div><button type="button" className="icon-btn" onClick={close}><X/></button></div><form className="modal-body" onSubmit={submit}><label>Name<input value={val} onChange={e=>setVal(e.target.value)} required autoFocus/></label><div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy}><Save/> {busy?"Saving…":"Save"}</button></div></form></div></div>, document.body);
+}
+
+function getEffectiveItemPerms(item, perm, folders = [], isFolder = false) {
+  if (perm?.isAdmin) {
+    return { canView: true, canEdit: true, canDownload: true, canShare: true, canDelete: true, hasExplicitShare: false };
+  }
+  const uid = perm?.userId;
+  let grant = uid && item?.sharePermissions?.[uid];
+  if (!grant && uid && Array.isArray(item?.sharedWith) && item.sharedWith.includes(uid)) {
+    grant = { canView: true, canEdit: false, canDownload: false };
+  }
+  if (!grant && !isFolder && uid) {
+    let currId = item?.subfolderId || item?.folderId;
+    const seen = new Set();
+    while (currId && !seen.has(currId)) {
+      seen.add(currId);
+      const f = folders.find(x => x.id === currId);
+      if (!f) break;
+      if (f.sharePermissions?.[uid]) { grant = f.sharePermissions[uid]; break; }
+      if (Array.isArray(f.sharedWith) && f.sharedWith.includes(uid)) {
+        grant = { canView: true, canEdit: false, canDownload: false };
+        break;
+      }
+      currId = f.parentFolderId;
+    }
+  }
+  if (grant) {
+    const canView = !!grant.canView;
+    const canEdit = !!grant.canEdit;
+    const canDownload = !!grant.canDownload;
+    const canShare = grant.canShare !== undefined ? !!grant.canShare : (canEdit || canDownload);
+    return { canView, canEdit, canDownload, canShare, canDelete: false, hasExplicitShare: true };
+  }
+  const canView = !!perm?.canPreview;
+  const canEdit = !!perm?.canEdit;
+  const canDownload = !!perm?.canDownload;
+  const canShare = perm?.canShare !== undefined ? !!perm.canShare : (canEdit || canDownload);
+  return { canView, canEdit, canDownload, canShare, canDelete: false, hasExplicitShare: false };
+}
+
+function ShareModal({item,itemType="folder",folders=[],perm={},close,onDone,notify}) {
+  const allUsers = useMemo(()=>getUsers().filter(u=>u.id!==perm.userId),[perm.userId]);
+  const eff = getEffectiveItemPerms(item, perm, folders, itemType==="folder");
+  const allowedGrants = perm.isAdmin
+    ? { canView: true, canEdit: true, canDownload: true, canShare: true }
+    : { canView: eff.canView, canEdit: eff.canEdit, canDownload: eff.canDownload, canShare: eff.canShare };
+
+  const [grants,setGrants] = useState(()=>{
+    const init = {};
+    const existing = item.sharePermissions || {};
+    (item.sharedWith || []).forEach(uid=>{
+      if(uid===perm.userId) return;
+      const g = existing[uid] || { canView: true, canEdit: false, canDownload: false, canShare: false };
+      init[uid] = {
+        canView: !!g.canView && allowedGrants.canView,
+        canEdit: !!g.canEdit && allowedGrants.canEdit,
+        canDownload: !!g.canDownload && allowedGrants.canDownload,
+        canShare: !!g.canShare && allowedGrants.canShare,
+      };
+    });
+    return init;
+  });
+  const [busy,setBusy] = useState(false);
+
+  const toggleUser = id => {
+    setGrants(prev=>{
+      const next = {...prev};
+      if(next[id]) delete next[id];
+      else next[id] = { canView: allowedGrants.canView, canEdit: false, canDownload: false, canShare: false };
+      return next;
+    });
+  };
+
+  const togglePerm = (id, key) => {
+    if(!allowedGrants[key]) return;
+    setGrants(prev=>({
+      ...prev,
+      [id]: { ...(prev[id]||{}), [key]: !prev[id]?.[key] }
+    }));
+  };
+
+  const submit = async e => {
+    e.preventDefault();
+    const selectedIds = Object.keys(grants);
+    for(const uid of selectedIds){
+      const g = grants[uid];
+      if(!g.canView && !g.canEdit && !g.canDownload){
+        notify("Please tick at least one permission (View, Edit, or Download) for each selected person.","error");
+        return;
+      }
+    }
+    const label = itemType==="folder" ? item.name : (item.documentName || item.originalFilename || "this document");
+    if(!(await askConfirm({ title:"Save Sharing Settings", message:`Save sharing permissions for "${label}"?`, confirmText:"Save Sharing" }))) return;
+    setBusy(true);
+    try {
+      const mergedPerms = perm.isAdmin ? {} : { ...(item.sharePermissions || {}) };
+      if(!perm.isAdmin){
+        allUsers.forEach(u=>{ if(!grants[u.id]) delete mergedPerms[u.id]; });
+      }
+      selectedIds.forEach(uid=>{ mergedPerms[uid] = grants[uid]; });
+      const sharedWith = perm.isAdmin
+        ? selectedIds
+        : Array.from(new Set([...(item.sharedWith||[]).filter(id=>id===perm.userId), ...selectedIds]));
+
+      const updated = { ...item, sharedWith, sharePermissions: mergedPerms };
+      await put(itemType==="folder" ? "folders" : "documents", updated);
+
+      const summaryParts = selectedIds.map(uid=>{
+        const u = allUsers.find(x=>x.id===uid);
+        const g = grants[uid];
+        const permsList = [g.canView&&"View", g.canEdit&&"Edit", g.canDownload&&"Download", g.canShare&&"Share"].filter(Boolean).join(", ");
+        return `${u?.name||u?.email||uid} (${permsList})`;
+      });
+      const sharedWithSummary = summaryParts.length ? summaryParts.join("; ") : "Removed all shares";
+      await logAccess(ACTIONS.SHARE, {
+        id: item.id,
+        documentName: itemType==="folder" ? item.name : (item.documentName || item.originalFilename || item.linkUrl),
+        originalFilename: itemType==="folder" ? "Folder" : (item.originalFilename || ""),
+        categoryId: item.categoryId,
+        folderId: itemType==="folder" ? item.id : item.folderId,
+        isLink: !!item.isLink,
+      }, { itemType, sharedWithSummary });
+
+      onDone();
+      notify(`${itemType==="folder"?"Folder":"Document"} sharing updated.`);
+      close();
+    } finally { setBusy(false); }
+  };
+
+  const itemName = itemType==="folder" ? item.name : (item.documentName || item.originalFilename || "Document");
+
+  return createPortal(<div className="modal-backdrop" onClick={close}><div className="modal small-modal share-modal" onClick={e=>e.stopPropagation()}>
+    <div className="modal-head"><div><b>Share {itemType==="folder"?"Folder":"File"}</b><span>Choose people and permissions for "{itemName}"</span></div><button type="button" className="icon-btn" onClick={close}><X/></button></div>
+    <form className="modal-body" onSubmit={submit}>
+      {allUsers.length===0
+        ? <p className="share-empty">No other user accounts found. Create an account in Admin → Accounts first.</p>
+        : <div className="share-list">
+            {allUsers.map(u=>{
+              const checked = !!grants[u.id];
+              const g = grants[u.id] || {};
+              return <div key={u.id} className={"share-user-card "+(checked?"active":"")}>
+                <label className="share-user-row">
+                  <input type="checkbox" checked={checked} onChange={()=>toggleUser(u.id)}/>
+                  <div className="share-user-info">
+                    <b>{u.name}</b>
+                    <span>{u.email}</span>
+                  </div>
+                </label>
+                {checked&&<div className="share-perms">
+                  {[["canView","View"],["canEdit","Edit"],["canDownload","Download"],["canShare","Can Share"]].map(([k,lbl])=>(
+                    <label key={k} className={"share-perm-chip "+(!allowedGrants[k]?"disabled":"")}>
+                      <input type="checkbox" checked={!!g[k]} disabled={!allowedGrants[k]} onChange={()=>togglePerm(u.id,k)}/>
+                      <span>{lbl}</span>
+                    </label>
+                  ))}
+                </div>}
+              </div>;
+            })}
+          </div>
+      }
+      <div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy}><Share2/> {busy?"Saving…":"Save Sharing"}</button></div>
+    </form>
+  </div></div>, document.body);
 }
 
 function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
   const folderList = allFolders || folders;
   const [menu,setMenu] = useState(null);
   const [renaming,setRenaming] = useState(null);
+  const [sharing,setSharing] = useState(null);
 
   const deleteFolderTree = async f => {
-    if(!confirm(`Delete folder "${f.name}" and all subfolders/documents inside it?`)) return;
+    const ok = await askConfirm({ title:"Delete Folder", message:`Delete folder "${f.name}" and all subfolders/documents inside it?`, confirmText:"Delete", danger:true });
+    if(!ok) return;
     const ids = getDescendantFolderIds(f.id, folderList);
     const toDeleteDocs = docs.filter(d => ids.has(d.subfolderId || d.folderId));
     for(const d of toDeleteDocs) await deleteDocument(d.id);
@@ -397,8 +755,10 @@ function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
   };
 
   if(!folders.length) return null;
+  const menuEff = menu ? getEffectiveItemPerms(menu.folder, perm, folderList, true) : null;
   const menuItems = menu ? [
-    {label:"Rename", icon:<Pencil/>, onClick:()=>setRenaming(menu.folder)},
+    ...((perm.isAdmin || menuEff.canEdit || !menuEff.hasExplicitShare) ? [{label:"Rename", icon:<Pencil/>, onClick:()=>setRenaming(menu.folder)}] : []),
+    ...(menuEff.canShare ? [{label:"Share", icon:<Share2/>, onClick:()=>setSharing(menu.folder)}] : []),
     ...(perm.isAdmin ? [{label:"Delete", icon:<Trash2/>, danger:true, onClick:()=>deleteFolderTree(menu.folder)}] : [])
   ] : [];
 
@@ -426,6 +786,7 @@ function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
     })}</div>
     <ContextMenu menu={menu} close={()=>setMenu(null)} items={menuItems}/>
     {renaming && <RenameModal title="Rename Folder" initialValue={renaming.name} close={()=>setRenaming(null)} onSave={async name=>{await put("folders",{...renaming,name});onDone();notify("Folder renamed.")}}/>}
+    {sharing && <ShareModal item={sharing} itemType="folder" folders={folderList} perm={perm} close={()=>setSharing(null)} onDone={onDone} notify={notify}/>}
   </>;
 }
 
@@ -470,21 +831,25 @@ function DocumentTable({docs,folders,cats,query="",onRefresh,notify,perm={}}) {
   const folderName=id=>folders.find(f=>f.id===id)?.name||"—";
   const [menu,setMenu]=useState(null);
   const [renaming,setRenaming]=useState(null);
+  const [sharing,setSharing]=useState(null);
 
   const deleteDoc = async d => {
-    if(!confirm(`Are you sure you want to delete "${d.documentName||d.originalFilename||"this document"}"?`)) return;
+    const ok = await askConfirm({ title:"Delete Document", message:`Are you sure you want to delete "${d.documentName||d.originalFilename||"this document"}"?`, confirmText:"Delete", danger:true });
+    if(!ok) return;
     await logAccess(ACTIONS.DELETE, d);
     await deleteDocument(d.id);
     onRefresh();
     notify("Document deleted.");
   };
 
+  const menuEff = menu ? getEffectiveItemPerms(menu.doc, perm, folders, false) : null;
   const menuItems = menu ? [
-    {label:"Rename", icon:<Pencil/>, onClick:()=>setRenaming(menu.doc)},
+    ...((perm.isAdmin || menuEff.canEdit || !menuEff.hasExplicitShare) ? [{label:"Rename", icon:<Pencil/>, onClick:()=>setRenaming(menu.doc)}] : []),
+    ...(menuEff.canShare ? [{label:"Share", icon:<Share2/>, onClick:()=>setSharing(menu.doc)}] : []),
     ...(perm.isAdmin ? [{label:"Delete", icon:<Trash2/>, danger:true, onClick:()=>deleteDoc(menu.doc)}] : [])
   ] : [];
 
-  return <div className="table-wrap"><table><thead><tr><th>Document</th><th>Category</th><th>Folder</th><th>Document Date</th><th>Type</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>{docs.map(d=><tr key={d.id} data-context-item="doc" onContextMenu={e=>{e.preventDefault();e.stopPropagation();setMenu({doc:d,x:e.clientX,y:e.clientY})}}><td><div className="doc-name"><span className="file-icon">{iconFor(d)}</span><div><NavLink to={"/document/"+d.id}>{highlight(d.documentName||d.originalFilename||d.linkUrl,query)}</NavLink><small>{d.isLink?(d.linkType==="drive"?"Drive Link":"External Link"):fmtSize(d.fileSize)} • Added {fmtDate(d.uploadedAt)}</small></div></div></td><td>{cats.find(c=>c.id===d.categoryId)?.name||d.categoryId}</td><td>{folderName(d.subfolderId||d.folderId)}</td><td>{fmtDate(d.documentDate)}</td><td><span className="type">{extOf(d)}</span></td><td><div className="tag-row">{(d.tags||[]).slice(0,3).map(t=><span className="tag" key={t}><Tag/>{t}</span>)}</div></td><td><span className={"status "+(d.processingStatus==="Completed ✓"||d.processingStatus==="Linked"?"done":"warn")}>{d.processingStatus}</span></td><td><div className="row-actions">{perm.canPreview&&<NavLink title="View" to={"/document/"+d.id}><Eye/></NavLink>}{d.isLink?perm.canPreview&&<button title="Open Link" onClick={()=>openLink(d)}><ExternalLink/></button>:perm.canDownload&&<button title="Download" onClick={()=>downloadDoc(d)}><Download/></button>}<button type="button" title="Options" data-context-item="doc" onClick={e=>{e.stopPropagation();const r=e.currentTarget.getBoundingClientRect();setMenu({doc:d,x:r.right-160,y:r.bottom+4})}}><MoreVertical/></button></div></td></tr>)}</tbody></table>{!docs.length&&<Empty title="No documents found" text="No documents match your current search or filters."/>}<ContextMenu menu={menu} close={()=>setMenu(null)} items={menuItems}/>{renaming&&<RenameModal title="Rename Document" initialValue={renaming.documentName||renaming.originalFilename} close={()=>setRenaming(null)} onSave={async name=>{await put("documents",{...renaming,documentName:name,updatedAt:new Date().toISOString()});onRefresh();notify("Document renamed.")}}/>}</div>
+  return <div className="table-wrap"><table><thead><tr><th>Document</th><th>Category</th><th>Folder</th><th>Document Date</th><th>Type</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>{docs.map(d=>{const dp=getEffectiveItemPerms(d,perm,folders,false);return <tr key={d.id} data-context-item="doc" onContextMenu={e=>{e.preventDefault();e.stopPropagation();setMenu({doc:d,x:e.clientX,y:e.clientY})}}><td><div className="doc-name"><span className="file-icon">{iconFor(d)}</span><div><NavLink to={"/document/"+d.id}>{highlight(d.documentName||d.originalFilename||d.linkUrl,query)}</NavLink><small>{d.isLink?(d.linkType==="drive"?"Drive Link":"External Link"):fmtSize(d.fileSize)} • Added {fmtDate(d.uploadedAt)}</small></div></div></td><td>{cats.find(c=>c.id===d.categoryId)?.name||d.categoryId}</td><td>{folderName(d.subfolderId||d.folderId)}</td><td>{fmtDate(d.documentDate)}</td><td><span className="type">{extOf(d)}</span></td><td><div className="tag-row">{(d.tags||[]).slice(0,3).map(t=><span className="tag" key={t}><Tag/>{t}</span>)}</div></td><td><span className={"status "+(d.processingStatus==="Completed ✓"||d.processingStatus==="Linked"?"done":"warn")}>{d.processingStatus}</span></td><td><div className="row-actions">{dp.canView&&<NavLink title="View" to={"/document/"+d.id}><Eye/></NavLink>}{d.isLink?dp.canView&&<button title="Open Link" onClick={()=>openLink(d)}><ExternalLink/></button>:dp.canDownload&&<button title="Download" onClick={()=>downloadDoc(d)}><Download/></button>}<button type="button" title="Options" data-context-item="doc" onClick={e=>{e.stopPropagation();const r=e.currentTarget.getBoundingClientRect();setMenu({doc:d,x:r.right-160,y:r.bottom+4})}}><MoreVertical/></button></div></td></tr>})}</tbody></table>{!docs.length&&<Empty title="No documents found" text="No documents match your current search or filters."/>}<ContextMenu menu={menu} close={()=>setMenu(null)} items={menuItems}/>{renaming&&<RenameModal title="Rename Document" initialValue={renaming.documentName||renaming.originalFilename} close={()=>setRenaming(null)} onSave={async name=>{await put("documents",{...renaming,documentName:name,updatedAt:new Date().toISOString()});onRefresh();notify("Document renamed.")}}/>}{sharing&&<ShareModal item={sharing} itemType="document" folders={folders} perm={perm} close={()=>setSharing(null)} onDone={onRefresh} notify={notify}/>}</div>
 }
 
 function highlight(text,q){
@@ -510,7 +875,9 @@ function extOf(d){
   if(d?.isLink) return (d.linkType||"link").toUpperCase();
   return (d?.originalFilename?.split(".").pop()||"file").toUpperCase();
 }
-function downloadDoc(d){
+async function downloadDoc(d){
+  const label = d?.documentName || d?.originalFilename || "this file";
+  if(!(await askConfirm({ title:"Download Document", message:`Download "${label}"?`, confirmText:"Download" }))) return;
   // Record who downloaded this document before handing it to the browser.
   logAccess(d?.isLink?ACTIONS.OPEN:ACTIONS.DOWNLOAD, d);
   if(d?.isLink){ window.open(d.linkUrl,"_blank","noopener,noreferrer"); return; }
@@ -520,20 +887,21 @@ function openLink(d){
   if(d?.linkUrl){ logAccess(ACTIONS.OPEN, d); window.open(d.linkUrl,"_blank","noopener,noreferrer"); }
 }
 
-function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=useParams(); const d=docs.find(x=>x.id===id); const [editing,setEditing]=useState(false); const [preview,setPreview]=useState(false); const [busy,setBusy]=useState(false); if(!d)return <Empty title="Document not found" text="The document may have been deleted."/>; const folder=folders.find(f=>f.id===d.folderId); const ext=d.isLink?(d.linkType||"link"):d.originalFilename.split(".").pop().toLowerCase();
- const saveMeta=async e=>{e.preventDefault(); const fd=new FormData(e.currentTarget); Object.assign(d,{documentName:fd.get("name"),documentDate:fd.get("date"),tags:fd.get("tags").split(",").map(x=>x.trim()).filter(Boolean),updatedAt:new Date().toISOString()}); if(d.isLink&&fd.get("linkUrl"))d.linkUrl=fd.get("linkUrl"); if(d.categoryId==="agreement")Object.assign(d,{applicationStartDate:fd.get("appStart"),applicationEndDate:fd.get("appEnd"),agreementType:fd.get("agreementType"),partyToAgreement:fd.get("agreementParty")}); await put("documents",d); setEditing(false); onRefresh(); notify("Document information updated.");};
- const removeIt=async()=>{if(confirm("Are you sure you want to delete this document?")){await logAccess(ACTIONS.DELETE, d);await deleteDocument(d.id);onRefresh();notify("Document deleted.");}}
+function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=useParams(); const d=docs.find(x=>x.id===id); const [editing,setEditing]=useState(false); const [preview,setPreview]=useState(false); const [sharing,setSharing]=useState(false); const [busy,setBusy]=useState(false); if(!d)return <Empty title="Document not found" text="The document may have been deleted."/>; const folder=folders.find(f=>f.id===d.folderId); const ext=d.isLink?(d.linkType||"link"):d.originalFilename.split(".").pop().toLowerCase(); const dp=getEffectiveItemPerms(d,perm,folders,false);
+ const saveMeta=async e=>{e.preventDefault(); const fd=new FormData(e.currentTarget); if(!(await askConfirm({ title:"Save Changes", message:`Save changes to "${fd.get("name")||d.documentName}"?`, confirmText:"Save Changes" }))) return; Object.assign(d,{documentName:fd.get("name"),documentDate:fd.get("date"),tags:fd.get("tags").split(",").map(x=>x.trim()).filter(Boolean),updatedAt:new Date().toISOString()}); if(d.isLink&&fd.get("linkUrl"))d.linkUrl=fd.get("linkUrl"); if(d.categoryId==="agreement")Object.assign(d,{applicationStartDate:fd.get("appStart"),applicationEndDate:fd.get("appEnd"),agreementType:fd.get("agreementType"),partyToAgreement:fd.get("agreementParty")}); await put("documents",d); setEditing(false); onRefresh(); notify("Document information updated.");};
+ const removeIt=async()=>{if(await askConfirm({ title:"Delete Document", message:"Are you sure you want to delete this document?", confirmText:"Delete", danger:true })){await logAccess(ACTIONS.DELETE, d);await deleteDocument(d.id);onRefresh();notify("Document deleted.");}}
  const reprocess=async()=>{if(d.isLink){notify("Links cannot be reprocessed.","error");return;} setBusy(true); await reprocessDocument(d,s=>{}); setBusy(false); onRefresh(); notify(d.processingStatus==="Completed ✓"?"Text extraction completed.":"Text extraction failed.","success");};
  return <><div className="breadcrumbs"><NavLink to={"/category/"+d.categoryId}>Workspace</NavLink><ChevronRight/><span>{folder?.name||"Folder"}</span><ChevronRight/><span>{d.documentName}</span></div>
  <div className="detail-layout"><section className="panel detail"><div className="detail-top"><div className="large-file-icon">{iconFor(d)}</div><div><span className="type">{ext.toUpperCase()}</span><h1>{d.documentName}</h1><p>{d.isLink?(d.linkUrl||"External link"):(d.originalFilename)}</p></div><div className="detail-actions">
- {d.isLink?(<>{perm.canPreview&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{perm.canPreview&&<button className="secondary" onClick={()=>openLink(d)}><ExternalLink/> Open Link</button>}</>):(<>{perm.canPreview&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{perm.canDownload&&<button className="secondary" onClick={()=>downloadDoc(d)}><Download/> Download</button>}</>)}
- {perm.canEdit&&<button className="secondary" onClick={()=>setEditing(!editing)}><Pencil/> Edit</button>}
- {perm.canDelete&&<button className="danger ghost" onClick={removeIt}><Trash2/></button>}
+ {d.isLink?(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canView&&<button className="secondary" onClick={()=>openLink(d)}><ExternalLink/> Open Link</button>}</>):(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canDownload&&<button className="secondary" onClick={()=>downloadDoc(d)}><Download/> Download</button>}</>)}
+ {dp.canEdit&&<button className="secondary" onClick={()=>setEditing(!editing)}><Pencil/> Edit</button>}
+ {dp.canShare&&<button className="secondary" onClick={()=>setSharing(true)}><Share2/> Share</button>}
+ {dp.canDelete&&<button className="danger ghost" onClick={removeIt}><Trash2/></button>}
  </div></div>
- {perm.canEdit&&editing?<form className="edit-form" onSubmit={saveMeta}><label>Document Name<input name="name" defaultValue={d.documentName} required/></label><label>Document Date<input type="date" name="date" defaultValue={d.documentDate} required/></label><label>Tags<input name="tags" defaultValue={(d.tags||[]).join(", ")}/></label>{d.isLink&&<label style={{gridColumn:"1/-1"}}>Link URL<input name="linkUrl" defaultValue={d.linkUrl} required/></label>}{d.categoryId==="agreement"&&<><label>Application Start Date<input type="date" name="appStart" defaultValue={d.applicationStartDate} required/></label><label>Application End Date<input type="date" name="appEnd" defaultValue={d.applicationEndDate} required/></label><label>Type of Agreement<input name="agreementType" defaultValue={d.agreementType} required/></label><label>Party to the Agreement<input name="agreementParty" defaultValue={d.partyToAgreement} required/></label></>}<button className="primary"><Save/> Save Changes</button></form>:<div className="metadata-grid">{[["Document Date",fmtDate(d.documentDate)],["Category",cats.find(c=>c.id===d.categoryId)?.name],["Folder",folder?.name],["Subfolder",folders.find(f=>f.id===d.subfolderId)?.name||"—"],["File Type",ext.toUpperCase()],["File Size",d.isLink?"—":fmtSize(d.fileSize)],["Uploaded",fmtDate(d.uploadedAt)],["Status",d.processingStatus]].map(([a,b])=><div key={a}><small>{a}</small><b>{b||"—"}</b></div>)}{d.categoryId==="agreement"&&<><div><small>Agreement Type</small><b>{d.agreementType||"—"}</b></div><div><small>Party to Agreement</small><b>{d.partyToAgreement||"—"}</b></div><div><small>Application Start Date</small><b>{fmtDate(d.applicationStartDate)}</b></div><div><small>Application End Date</small><b>{fmtDate(d.applicationEndDate)}</b></div></>}{d.isLink&&<><div><small>Link Type</small><b>{(d.linkType||"link").toUpperCase()}</b></div><div style={{gridColumn:"1/-1"}}><small>Link URL</small><b style={{wordBreak:"break-all"}}>{d.linkUrl}</b></div></>}</div>}
+ {dp.canEdit&&editing?<form className="edit-form" onSubmit={saveMeta}><label>Document Name<input name="name" defaultValue={d.documentName} required/></label><label>Document Date<input type="date" name="date" defaultValue={d.documentDate} required/></label><label>Tags<input name="tags" defaultValue={(d.tags||[]).join(", ")}/></label>{d.isLink&&<label style={{gridColumn:"1/-1"}}>Link URL<input name="linkUrl" defaultValue={d.linkUrl} required/></label>}{d.categoryId==="agreement"&&<><label>Application Start Date<input type="date" name="appStart" defaultValue={d.applicationStartDate} required/></label><label>Application End Date<input type="date" name="appEnd" defaultValue={d.applicationEndDate} required/></label><label>Type of Agreement<input name="agreementType" defaultValue={d.agreementType} required/></label><label>Party to the Agreement<input name="agreementParty" defaultValue={d.partyToAgreement} required/></label></>}<button className="primary"><Save/> Save Changes</button></form>:<div className="metadata-grid">{[["Document Date",fmtDate(d.documentDate)],["Category",cats.find(c=>c.id===d.categoryId)?.name],["Folder",folder?.name],["Subfolder",folders.find(f=>f.id===d.subfolderId)?.name||"—"],["File Type",ext.toUpperCase()],["File Size",d.isLink?"—":fmtSize(d.fileSize)],["Uploaded",fmtDate(d.uploadedAt)],["Status",d.processingStatus]].map(([a,b])=><div key={a}><small>{a}</small><b>{b||"—"}</b></div>)}{d.categoryId==="agreement"&&<><div><small>Agreement Type</small><b>{d.agreementType||"—"}</b></div><div><small>Party to Agreement</small><b>{d.partyToAgreement||"—"}</b></div><div><small>Application Start Date</small><b>{fmtDate(d.applicationStartDate)}</b></div><div><small>Application End Date</small><b>{fmtDate(d.applicationEndDate)}</b></div></>}{d.isLink&&<><div><small>Link Type</small><b>{(d.linkType||"link").toUpperCase()}</b></div><div style={{gridColumn:"1/-1"}}><small>Link URL</small><b style={{wordBreak:"break-all"}}>{d.linkUrl}</b></div></>}</div>}
  <div className="tag-section"><b>Tags</b><div className="tag-row">{(d.tags||[]).map(t=><span className="tag" key={t}><Tag/>{t}</span>)}{!(d.tags||[]).length&&<span className="muted">No tags</span>}</div></div>
- {perm.canEdit&&!d.isLink&&<div className="extracted"><div><h2>Extracted Text</h2><span className={"status "+(d.extractedText?"done":"warn")}>{d.extractedText?"Searchable":"Not available"}</span></div><pre>{d.extractedText||"No extracted text is currently available for this document."}</pre><button className="secondary" disabled={busy} onClick={reprocess}><RefreshCw/> {busy?"Processing…":"Reprocess OCR / Text"}</button></div>}
- </section></div>{preview&&<PreviewModal d={d} ext={ext} close={()=>setPreview(false)}/>}</> }
+ {dp.canEdit&&!d.isLink&&<div className="extracted"><div><h2>Extracted Text</h2><span className={"status "+(d.extractedText?"done":"warn")}>{d.extractedText?"Searchable":"Not available"}</span></div><pre>{d.extractedText||"No extracted text is currently available for this document."}</pre><button className="secondary" disabled={busy} onClick={reprocess}><RefreshCw/> {busy?"Processing…":"Reprocess OCR / Text"}</button></div>}
+ </section></div>{preview&&<PreviewModal d={d} ext={ext} close={()=>setPreview(false)}/>}{sharing&&<ShareModal item={d} itemType="document" folders={folders} perm={perm} close={()=>setSharing(false)} onDone={onRefresh} notify={notify}/>}</> }
 
 function PreviewModal({d,ext,close}) {
   const [docxContent, setDocxContent] = useState('');
@@ -580,7 +948,7 @@ function PreviewModal({d,ext,close}) {
     }
   }, [ext, d.fileBlob]);
   
-  return (
+  return createPortal(
     <div className="modal-backdrop">
       <div className="modal preview-modal">
         <div className="modal-head">
@@ -624,7 +992,8 @@ function PreviewModal({d,ext,close}) {
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -700,7 +1069,7 @@ function AgreementUploadModal({categoryId,folderId,close,onDone,notify}) {
     } finally { setBusy(false); }
   };
 
-  return (
+  return createPortal(
     <div className="modal-backdrop">
       <div className="modal agr-modal">
         <div className="modal-head">
@@ -766,7 +1135,8 @@ function AgreementUploadModal({categoryId,folderId,close,onDone,notify}) {
           </div>
         </form>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -783,7 +1153,7 @@ function UploadModal({categoryId,folderId,documentOnly=false,close,onDone,notify
     const metadata={documentName:name||file.name,documentDate:date,categoryId:cat,folderId:folder,subfolderId:sub,tags:tags.split(",").map(x=>x.trim()).filter(Boolean)};
     if(cat==="agreement"&&!documentOnly)Object.assign(metadata,{applicationStartDate:appStart,applicationEndDate:appEnd,agreementType:agreementType.trim(),partyToAgreement:agreementParty.trim()});
     setBusy(true); try{await saveDocument({file,metadata,onStatus:setStatus}); notify("Document uploaded successfully."); onDone(); close()}catch(err){notify(err.message||"Upload failed.","error")}finally{setBusy(false)}};
- return <div className="modal-backdrop"><div className="modal"><div className="modal-head"><div><b>Upload Document</b><span>Save a file to this browser workspace</span></div><button className="icon-btn" onClick={close}><X/></button></div><form onSubmit={submit} className="modal-body"><label className="dropzone">{file?<><CheckCircle2/><b>{file.name}</b><span>{fmtSize(file.size)} • click to replace</span></>:<><UploadCloud/><b>Drop a document here</b><span>or click to browse • PDF, DOCX, XLSX, JPG, PNG</span></>}<input type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png" onChange={e=>{const f=e.target.files[0];setFile(f);if(f&&!name)setName(f.name.replace(/\.[^.]+$/,""))}}/></label>
+ return createPortal(<div className="modal-backdrop"><div className="modal"><div className="modal-head"><div><b>Upload Document</b><span>Save a file to this browser workspace</span></div><button className="icon-btn" onClick={close}><X/></button></div><form onSubmit={submit} className="modal-body"><label className="dropzone">{file?<><CheckCircle2/><b>{file.name}</b><span>{fmtSize(file.size)} • click to replace</span></>:<><UploadCloud/><b>Drop a document here</b><span>or click to browse • PDF, DOCX, XLSX, JPG, PNG</span></>}<input type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png" onChange={e=>{const f=e.target.files[0];setFile(f);if(f&&!name)setName(f.name.replace(/\.[^.]+$/,""))}}/></label>
  <div className="form-grid"><label>Document Name<input value={name} onChange={e=>setName(e.target.value)} required/></label><label>Document Date<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!folderId&&<><label>Category<select value={cat} onChange={e=>{setCat(e.target.value);setFolder("")}}>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Main Folder<select value={folder} onChange={e=>{setFolder(e.target.value);setSub("")}} required><option value="">Select folder</option>{main.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label><label>Subfolder (optional)<select value={sub} onChange={e=>setSub(e.target.value)}><option value="">No subfolder</option>{subs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label></>}<label>Tags<input value={tags} onChange={e=>setTags(e.target.value)} placeholder="Board, Compliance, 2026"/></label>
  {cat==="agreement"&&!documentOnly&&<>
    <label>Application Start Date<input type="date" value={appStart} onChange={e=>setAppStart(e.target.value)} required/></label>
@@ -792,24 +1162,79 @@ function UploadModal({categoryId,folderId,documentOnly=false,close,onDone,notify
    <label>Party to the Agreement<input value={agreementParty} onChange={e=>setAgreementParty(e.target.value)} placeholder="e.g. Vendor / Partner name" required/></label>
  </>}
  </div>
- {status&&<div className="processing"><RefreshCw className="spin"/>{status}</div>}<div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy||!file}>{busy?"Processing…":"Upload & Process"}</button></div></form></div></div> }
+ {status&&<div className="processing"><RefreshCw className="spin"/>{status}</div>}<div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy||!file}>{busy?"Processing…":"Upload & Process"}</button></div></form></div></div>, document.body) }
 
 function CreateFolder({categoryId,onDone,notify}) {const [open,setOpen]=useState(false); return <>{<button className="secondary" onClick={()=>setOpen(true)}><FolderPlus/> Create Folder</button>}{open&&<FolderModal categoryId={categoryId} close={()=>setOpen(false)} onDone={onDone} notify={notify}/>}</>}
 function CreateSubfolder({parentId,categoryId,onDone,notify}) {const [open,setOpen]=useState(false); return <>{<button className="secondary" onClick={()=>setOpen(true)}><Plus/> Create Subfolder</button>}{open&&<FolderModal categoryId={categoryId} parentId={parentId} close={()=>setOpen(false)} onDone={onDone} notify={notify}/>}</>}
-function FolderModal({categoryId,parentId,close,onDone,notify}) {const submit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);await put("folders",{id:crypto.randomUUID(),name:f.get("name"),categoryId,parentFolderId:parentId||null,description:f.get("description")||"",createdAt:new Date().toISOString()});onDone();notify(parentId?"Subfolder created successfully.":"Folder created successfully.");close()};return <div className="modal-backdrop"><div className="modal small-modal"><div className="modal-head"><div><b>{parentId?"Create Subfolder":"Create New Folder"}</b><span>Folders are persisted locally</span></div><button className="icon-btn" onClick={close}><X/></button></div><form className="modal-body" onSubmit={submit}><label>Folder Name<input name="name" required autoFocus/></label><label>Description<textarea name="description" rows="3"/></label><div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary"><Plus/> Create</button></div></form></div></div>}
+function FolderModal({categoryId,parentId,close,onDone,notify}) {const submit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);await put("folders",{id:crypto.randomUUID(),name:f.get("name"),categoryId,parentFolderId:parentId||null,description:f.get("description")||"",createdAt:new Date().toISOString()});onDone();notify(parentId?"Subfolder created successfully.":"Folder created successfully.");close()};return createPortal(<div className="modal-backdrop"><div className="modal small-modal"><div className="modal-head"><div><b>{parentId?"Create Subfolder":"Create New Folder"}</b><span>Folders are persisted locally</span></div><button className="icon-btn" onClick={close}><X/></button></div><form className="modal-body" onSubmit={submit}><label>Folder Name<input name="name" required autoFocus/></label><label>Description<textarea name="description" rows="3"/></label><div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary"><Plus/> Create</button></div></form></div></div>, document.body)}
 
 function Empty({title,text,action}){return <div className="empty"><div className="empty-icon"><Folder/></div><h3>{title}</h3><p>{text}</p>{action}</div>}
-function Settings({docs,folders,onRefresh,notify}) {const [importing,setImporting]=useState(false);const bytes=docs.reduce((a,d)=>a+(d.fileSize||0),0);const doExport=async()=>{const blob=await exportBackup();const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`dms-backup-${new Date().toISOString().slice(0,10)}.zip`;a.click();notify("Backup exported successfully.");}; const doImport=async e=>{const f=e.target.files[0];if(!f)return;setImporting(true);try{await importBackup(f);onRefresh();notify("Backup imported successfully.")}catch(err){notify("Import failed: "+err.message,"error")}finally{setImporting(false)}};const clear=async()=>{if(confirm("This will permanently clear all local DMS data. Continue?")){for(const s of ["documents","folders","categories","tags","settings","auditLog"])await clearStore(s);localStorage.removeItem("dms-theme");location.reload()}};return <><PageHeading title="Settings" subtitle="Manage local storage, backup and application preferences"/><div className="settings-grid"><section className="panel setting"><div className="setting-icon"><HardDrive/></div><div><h2>Storage</h2><p>Documents are stored in IndexedDB. Preferences use LocalStorage.</p><div className="setting-metrics"><b>{fmtSize(bytes)}<small>Estimated used</small></b><b>{docs.length}<small>Documents</small></b><b>{folders.length}<small>Folders</small></b></div></div></section><section className="panel setting"><div className="setting-icon"><Download/></div><div><h2>Export DMS Data</h2><p>Download metadata, folders, tags, extracted text and original files as a ZIP backup.</p><button className="primary" onClick={doExport}><Download/> Export Backup</button></div></section><section className="panel setting"><div className="setting-icon"><UploadCloud/></div><div><h2>Import DMS Backup</h2><p>Restore a previously exported DMS ZIP into this browser.</p><label className="secondary file-button"><Upload/> {importing?"Importing…":"Choose Backup"}<input type="file" accept=".zip" onChange={doImport}/></label></div></section><section className="panel setting danger-setting"><div className="setting-icon"><Trash2/></div><div><h2>Clear Local Data</h2><p>Delete every locally stored document, folder and configuration.</p><button className="danger" onClick={clear}><Trash2/> Clear Local Data</button></div></section></div><div className="local-notice"><Database/><div><b>Local Demo Workspace</b><p>This DMS has no backend authentication or cloud security. Data lives in the current browser profile. Export backups regularly.</p></div></div></>}
+function Settings({docs,folders,cats=[],onRefresh,notify}) {
+  const [importing,setImporting]=useState(false);
+  const [sectionOpen,setSectionOpen]=useState(false);
+  const [renamingSec,setRenamingSec]=useState(null);
+  const bytes=docs.reduce((a,d)=>a+(d.fileSize||0),0);
+  const customCats=cats.filter(c=>c.isCustom);
 
-function AdminPanel({notify}) {
+  const doExport=async()=>{const blob=await exportBackup();const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`dms-backup-${new Date().toISOString().slice(0,10)}.zip`;a.click();notify("Backup exported successfully.");};
+  const doImport=async e=>{const f=e.target.files[0];if(!f)return;setImporting(true);try{await importBackup(f);onRefresh();notify("Backup imported successfully.")}catch(err){notify("Import failed: "+err.message,"error")}finally{setImporting(false)}};
+  const clear=async()=>{if(await askConfirm({ title:"Clear Local Data", message:"This will permanently clear all local DMS data. Continue?", confirmText:"Clear All Data", danger:true })){for(const s of ["documents","folders","categories","tags","settings","auditLog"])await clearStore(s);localStorage.removeItem("dms-theme");location.reload()}};
+
+  const createSection=async e=>{
+    e.preventDefault();
+    const fd=new FormData(e.currentTarget);
+    const name=String(fd.get("name")||"").trim();
+    const description=String(fd.get("description")||"").trim();
+    if(!name) return;
+    const baseSlug=name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")||"section";
+    const id=cats.some(c=>c.id===baseSlug)?`${baseSlug}-${crypto.randomUUID().slice(0,6)}`:baseSlug;
+    await put("categories",{id,name,description:description||`${name} documents`,isCustom:true,createdAt:new Date().toISOString()});
+    onRefresh();
+    setSectionOpen(false);
+    notify(`Sidebar section "${name}" created.`);
+  };
+
+  const deleteSection=async sec=>{
+    const ok = await askConfirm({ title:"Delete Sidebar Section", message:`Delete sidebar section "${sec.name}" and all folders/documents inside it?`, confirmText:"Delete", danger:true });
+    if(!ok) return;
+    const secDocs=docs.filter(d=>d.categoryId===sec.id);
+    for(const d of secDocs) await deleteDocument(d.id);
+    const secFolders=folders.filter(f=>f.categoryId===sec.id);
+    for(const f of secFolders) await remove("folders",f.id);
+    await remove("categories",sec.id);
+    onRefresh();
+    notify(`Sidebar section "${sec.name}" deleted.`);
+  };
+
+  return <><PageHeading title="Settings" subtitle="Manage local storage, sidebar sections, backup and application preferences"/><div className="settings-grid">
+    <section className="panel setting"><div className="setting-icon"><FolderPlus/></div><div style={{flex:1}}><h2>Sidebar Sections</h2><p>Create custom top-level sections in the sidebar (like Agreement or Finance).</p><button className="primary" onClick={()=>setSectionOpen(true)}><Plus/> Create Sidebar Section</button>
+      {customCats.length>0&&<div style={{marginTop:14,display:"flex",flexDirection:"column",gap:6}}>
+        {customCats.map(c=><div key={c.id} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,padding:"7px 10px",border:"1px solid #e5e9f1",borderRadius:8,fontSize:12}}>
+          <div style={{minWidth:0}}><b style={{display:"block"}}>{c.name}</b>{c.description&&<small style={{color:"#98a2b3",fontSize:10}}>{c.description}</small>}</div>
+          <div className="row-actions"><button type="button" title="Rename" onClick={()=>setRenamingSec(c)}><Pencil/></button><button type="button" title="Delete" onClick={()=>deleteSection(c)}><Trash2/></button></div>
+        </div>)}
+      </div>}
+    </div></section>
+    <section className="panel setting"><div className="setting-icon"><HardDrive/></div><div><h2>Storage</h2><p>Documents are stored in IndexedDB. Preferences use LocalStorage.</p><div className="setting-metrics"><b>{fmtSize(bytes)}<small>Estimated used</small></b><b>{docs.length}<small>Documents</small></b><b>{folders.length}<small>Folders</small></b></div></div></section>
+    <section className="panel setting"><div className="setting-icon"><Download/></div><div><h2>Export DMS Data</h2><p>Download metadata, folders, tags, extracted text and original files as a ZIP backup.</p><button className="primary" onClick={doExport}><Download/> Export Backup</button></div></section>
+    <section className="panel setting"><div className="setting-icon"><UploadCloud/></div><div><h2>Import DMS Backup</h2><p>Restore a previously exported DMS ZIP into this browser.</p><label className="secondary file-button"><Upload/> {importing?"Importing…":"Choose Backup"}<input type="file" accept=".zip" onChange={doImport}/></label></div></section>
+    <section className="panel setting danger-setting"><div className="setting-icon"><Trash2/></div><div><h2>Clear Local Data</h2><p>Delete every locally stored document, folder and configuration.</p><button className="danger" onClick={clear}><Trash2/> Clear Local Data</button></div></section>
+  </div><div className="local-notice"><Database/><div><b>Local Demo Workspace</b><p>This DMS has no backend authentication or cloud security. Data lives in the current browser profile. Export backups regularly.</p></div></div>
+  {sectionOpen&&createPortal(<div className="modal-backdrop" onClick={()=>setSectionOpen(false)}><div className="modal small-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><b>Create Sidebar Section</b><span>Appears in the main sidebar navigation</span></div><button type="button" className="icon-btn" onClick={()=>setSectionOpen(false)}><X/></button></div><form className="modal-body" onSubmit={createSection}><label>Section Name<input name="name" placeholder="e.g. HR Policies, Legal, Compliance" required autoFocus/></label><label>Description<textarea name="description" rows="3" placeholder="Optional description"/></label><div className="modal-actions"><button type="button" className="secondary" onClick={()=>setSectionOpen(false)}>Cancel</button><button className="primary"><Plus/> Create Section</button></div></form></div></div>, document.body)}
+  {renamingSec&&<RenameModal title="Rename Sidebar Section" initialValue={renamingSec.name} close={()=>setRenamingSec(null)} onSave={async name=>{await put("categories",{...renamingSec,name});onRefresh();notify("Sidebar section renamed.")}}/>}
+  </>}
+
+function AdminPanel({cats=[],notify}) {
   const [users, setUsers] = useState(()=>getUsers().filter(u=>u.role==="employee"));
   const [showModal, setShowModal] = useState(false);
   const [editUser, setEditUser] = useState(null);
+  const sectionList = cats.length ? cats.map(c=>({id:c.id,label:c.name})) : ALL_SECTIONS;
 
   const refresh = () => setUsers(getUsers().filter(u=>u.role==="employee"));
 
-  const deleteUser = (id) => {
-    if(!confirm("Delete this account?")) return;
+  const deleteUser = async (id) => {
+    const ok = await askConfirm({ title:"Delete Account", message:"Are you sure you want to delete this account?", confirmText:"Delete", danger:true });
+    if(!ok) return;
     const all = getUsers().filter(u=>u.id!==id);
     saveUsers(all);
     refresh();
@@ -827,14 +1252,15 @@ function AdminPanel({notify}) {
         ? <Empty title="No employee accounts" text="Create an account to get started."/>
         : <div className="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Sections</th><th>Permissions</th><th></th></tr></thead><tbody>
           {users.map(u=><tr key={u.id}>
-            <td><div className="doc-name"><span className="file-icon" style={{background:"#e8f0fe",color:"#1a73e8"}}><b style={{fontSize:10}}>{u.initials}</b></span><div><b style={{fontSize:11,color:"#000"}}>{u.name}</b><small>{u.email}</small></div></div></td>
+            <td><div className="doc-name"><span className="file-icon" style={{background:"#e8f0fe",color:"#1a73e8"}}><b style={{fontSize:10}}>{u.initials}</b></span><div><b className="account-name">{u.name}</b><small>{u.email}</small></div></div></td>
             <td><small>{u.email}</small></td>
-            <td><div className="tag-row">{(u.permissions.sections||[]).map(s=><span className="tag" key={s}>{ALL_SECTIONS.find(x=>x.id===s)?.label||s}</span>)}</div></td>
+            <td><div className="tag-row">{(u.permissions.sections||[]).map(s=><span className="tag" key={s}>{sectionList.find(x=>x.id===s)?.label||s}</span>)}</div></td>
             <td><div className="tag-row">
               {u.permissions.canUpload&&<span className="tag" style={{background:"#e8f5e9",color:"#2e7d32"}}>Upload</span>}
               {u.permissions.canDownload&&<span className="tag" style={{background:"#e3f2fd",color:"#1565c0"}}>Download</span>}
               {u.permissions.canPreview&&<span className="tag" style={{background:"#f3e5f5",color:"#6a1b9a"}}>Preview</span>}
               {u.permissions.canEdit&&<span className="tag" style={{background:"#fff3e0",color:"#e65100"}}>Edit</span>}
+              {u.permissions.canShare&&<span className="tag" style={{background:"#eef2ff",color:"#4338ca"}}>Share</span>}
               {u.permissions.canDelete&&<span className="tag" style={{background:"#fce4ec",color:"#b71c1c"}}>Delete</span>}
             </div></td>
             <td><div className="row-actions">
@@ -846,7 +1272,11 @@ function AdminPanel({notify}) {
       }
     </section>
 
-    {showModal&&<UserModal user={editUser} onClose={()=>setShowModal(false)} onSave={(u)=>{
+    {showModal&&<UserModal user={editUser} sections={sectionList} notify={notify} onClose={()=>setShowModal(false)} onResetPassword={u=>{
+      const all = getUsers();
+      const idx = all.findIndex(x=>x.id===u.id);
+      if(idx>=0){ all[idx]=u; saveUsers(all); refresh(); }
+    }} onSave={(u)=>{
       const all = getUsers();
       const idx = all.findIndex(x=>x.id===u.id);
       if(idx>=0) all[idx]=u; else all.push(u);
@@ -858,50 +1288,92 @@ function AdminPanel({notify}) {
   </>;
 }
 
-function UserModal({user, onClose, onSave}) {
+function generatePassword(len = 10) {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#$%";
+  let out = "";
+  const arr = new Uint32Array(len);
+  crypto.getRandomValues(arr);
+  for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+  return out;
+}
+
+function UserModal({user, sections=ALL_SECTIONS, notify, onClose, onResetPassword, onSave}) {
   const isEdit = !!user;
   const [name,     setName]     = useState(user?.name||"");
   const [email,    setEmail]    = useState(user?.email||"");
-  const [password, setPassword] = useState(user?.password||"");
+  const [password, setPassword] = useState("");
   const [initials, setInitials] = useState(user?.initials||"");
   const [perm, setPerm] = useState(user?.permissions || {
-    canUpload:false, canDownload:false, canPreview:false, canEdit:false, canDelete:false,
+    canUpload:false, canDownload:false, canPreview:false, canEdit:false, canShare:false, canDelete:false,
     sections:[]
   });
+  const [resetPwd, setResetPwd] = useState(null);
+  const [copied,   setCopied]   = useState(false);
 
   const toggle = (key) => setPerm(p=>({...p, [key]:!p[key]}));
   const toggleSection = (id) => setPerm(p=>({...p, sections: p.sections.includes(id) ? p.sections.filter(s=>s!==id) : [...p.sections,id]}));
 
-  const submit = e => {
+  const handleResetPassword = async () => {
+    const ok = await askConfirm({
+      title: "Reset Password",
+      message: `Auto-generate a new password for "${user.name}"?`,
+      confirmText: "Reset Password",
+      danger: true
+    });
+    if(!ok) return;
+    const newPwd = generatePassword(10);
+    onResetPassword?.({ ...user, password: newPwd });
+    setCopied(false);
+    setResetPwd(newPwd);
+    notify?.("Password reset successfully.");
+  };
+
+  const copyPwd = async () => {
+    if(!resetPwd) return;
+    try {
+      await navigator.clipboard.writeText(resetPwd);
+      setCopied(true);
+      setTimeout(()=>setCopied(false), 2000);
+    } catch {
+      notify?.("Could not copy to clipboard.","error");
+    }
+  };
+
+  const submit = async e => {
     e.preventDefault();
-    if(!email||!password||!name) return;
+    if(!email||(!isEdit&&!password)||!name) return;
     // check duplicate email (skip self)
     const existing = getUsers().find(u=>u.email===email.trim().toLowerCase()&&u.id!==user?.id);
-    if(existing){alert("An account with this email already exists.");return;}
+    if(existing){await showAlert({ title:"Duplicate Email", message:"An account with this email already exists." });return;}
+    if(!(await askConfirm({ title: isEdit ? "Save Account Changes" : "Create Employee Account", message: isEdit ? `Save changes for "${name.trim()}"?` : `Create employee account for "${name.trim()}"?`, confirmText: isEdit ? "Save Changes" : "Create Account" }))) return;
     onSave({
       id: user?.id || crypto.randomUUID(),
       name: name.trim(),
       email: email.trim().toLowerCase(),
-      password,
+      password: isEdit ? user.password : password,
       initials: initials.trim().toUpperCase().slice(0,2) || name.trim().slice(0,2).toUpperCase(),
       role: "employee",
       permissions: perm
     });
   };
 
-  return <div className="modal-backdrop"><div className="modal" style={{width:"min(620px,100%)"}}>
-    <div className="modal-head"><div><b>{isEdit?"Edit Account":"Create Employee Account"}</b><span>Set login credentials and permissions</span></div><button className="icon-btn" onClick={onClose}><X/></button></div>
-    <form className="modal-body" onSubmit={submit}>
-      <div className="form-grid">
-        <label>Full Name<input value={name} onChange={e=>setName(e.target.value)} required placeholder="e.g. John Doe"/></label>
-        <label>Initials (2 chars)<input value={initials} onChange={e=>setInitials(e.target.value)} placeholder="e.g. JD" maxLength={2}/></label>
-        <label>Email Address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="john@company.com"/></label>
-        <label>Password<input type="text" value={password} onChange={e=>setPassword(e.target.value)} required placeholder="Set a password"/></label>
-      </div>
+  return <>
+    {createPortal(<div className="modal-backdrop"><div className="modal" style={{width:"min(620px,100%)"}}>
+      <div className="modal-head"><div><b>{isEdit?"Edit Account":"Create Employee Account"}</b><span>Set login credentials and permissions</span></div><button type="button" className="icon-btn" onClick={onClose}><X/></button></div>
+      <form className="modal-body" onSubmit={submit}>
+        <div className="form-grid">
+          <label>Full Name<input value={name} onChange={e=>setName(e.target.value)} required placeholder="e.g. John Doe"/></label>
+          <label>Initials (2 chars)<input value={initials} onChange={e=>setInitials(e.target.value)} placeholder="e.g. JD" maxLength={2}/></label>
+          <label>Email Address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="john@company.com"/></label>
+          {isEdit
+            ? <label>Password<button type="button" className="secondary" style={{marginTop:5,width:"100%",justifyContent:"center"}} onClick={handleResetPassword}><RefreshCw/> Reset Password</button></label>
+            : <label>Password<input type="text" value={password} onChange={e=>setPassword(e.target.value)} required placeholder="Set a password"/></label>
+          }
+        </div>
 
       <div className="admin-section-title">Sidebar Access</div>
       <div className="perm-grid">
-        {ALL_SECTIONS.map(s=><label key={s.id} className="perm-check">
+        {sections.map(s=><label key={s.id} className="perm-check">
           <input type="checkbox" checked={perm.sections.includes(s.id)} onChange={()=>toggleSection(s.id)}/>
           <span>{s.label}</span>
         </label>)}
@@ -909,7 +1381,7 @@ function UserModal({user, onClose, onSave}) {
 
       <div className="admin-section-title">Document Permissions</div>
       <div className="perm-grid">
-        {[["canUpload","Can Upload"],["canDownload","Can Download"],["canPreview","Can Preview"],["canEdit","Can Edit Metadata"],["canDelete","Can Delete"]].map(([key,label])=><label key={key} className="perm-check">
+        {[["canUpload","Can Upload"],["canDownload","Can Download"],["canPreview","Can Preview"],["canEdit","Can Edit Metadata"],["canShare","Can Share"],["canDelete","Can Delete"]].map(([key,label])=><label key={key} className="perm-check">
           <input type="checkbox" checked={!!perm[key]} onChange={()=>toggle(key)}/>
           <span>{label}</span>
         </label>)}
@@ -920,7 +1392,19 @@ function UserModal({user, onClose, onSave}) {
         <button className="primary">{isEdit?"Save Changes":"Create Account"}</button>
       </div>
     </form>
-  </div></div>;
+  </div></div>, document.body)}
+  {resetPwd && createPortal(<div className="modal-backdrop" onClick={()=>setResetPwd(null)}><div className="modal small-modal" onClick={e=>e.stopPropagation()}>
+    <div className="modal-head"><div><b>Password Reset</b><span>New auto-generated password for {user?.name}</span></div><button type="button" className="icon-btn" onClick={()=>setResetPwd(null)}><X/></button></div>
+    <div className="modal-body">
+      <p style={{margin:"0 0 12px",fontSize:12,color:"#667085"}}>Copy and share this new password securely. It will not be shown again.</p>
+      <div style={{display:"flex",alignItems:"center",gap:8,padding:"10px 12px",border:"1px solid #dfe4ec",borderRadius:8,background:"#f8fafc"}}>
+        <code style={{flex:1,fontSize:15,fontWeight:700,letterSpacing:"0.04em",color:"#101828",userSelect:"all"}}>{resetPwd}</code>
+        <button type="button" className="primary" onClick={copyPwd}>{copied?<><CheckCircle2/> Copied!</>:"Copy"}</button>
+      </div>
+      <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setResetPwd(null)}>Done</button></div>
+    </div>
+  </div></div>, document.body)}
+  </>;
 }
 
 /* ─────────────────────────────────────────────────────────────
@@ -934,11 +1418,11 @@ const roleLabel = role => role==="superadmin"?"Super Admin":role==="admin"?"Admi
 
 function ActionBadge({action}) {
   const meta = ACTION_META[action] || {label:action||"Unknown",tone:"open"};
-  const Icon = action===ACTIONS.DELETE?Trash2:action===ACTIONS.DOWNLOAD?Download:ExternalLink;
+  const Icon = action===ACTIONS.DELETE?Trash2:action===ACTIONS.DOWNLOAD?Download:action===ACTIONS.SHARE?Share2:ExternalLink;
   return <span className={"action-badge "+meta.tone}><Icon/>{meta.label}</span>;
 }
 
-function RecordOfAccess({refresh,onRefresh,notify}) {
+function RecordOfAccess({cats=[],refresh,onRefresh,notify}) {
   const [logs,setLogs]=useState([]);
   const [loading,setLoading]=useState(true);
   const [action,setAction]=useState("");
@@ -971,7 +1455,7 @@ function RecordOfAccess({refresh,onRefresh,notify}) {
     return logs.filter(l=>{
       if(action && l.action!==action) return false;
       if(account && l.email!==account) return false;
-      if(x && ![l.documentName,l.originalFilename,l.email,l.name].some(v=>(v||"").toLowerCase().includes(x))) return false;
+      if(x && ![l.documentName,l.originalFilename,l.email,l.name,l.sharedWithSummary].some(v=>(v||"").toLowerCase().includes(x))) return false;
       if(from && (l.timestamp||"").slice(0,10)<from) return false;
       if(to   && (l.timestamp||"").slice(0,10)>to)   return false;
       return true;
@@ -982,6 +1466,7 @@ function RecordOfAccess({refresh,onRefresh,notify}) {
     total:logs.length,
     downloads:logs.filter(l=>l.action===ACTIONS.DOWNLOAD).length,
     opens:logs.filter(l=>l.action===ACTIONS.OPEN).length,
+    shares:logs.filter(l=>l.action===ACTIONS.SHARE).length,
     deletes:logs.filter(l=>l.action===ACTIONS.DELETE).length,
   }),[logs]);
 
@@ -991,11 +1476,11 @@ function RecordOfAccess({refresh,onRefresh,notify}) {
   const exportCsv=()=>{
     const esc=v=>`"${String(v??"").replace(/"/g,'""')}"`;
     const rows=[
-      ["When","Activity","Document","Original File","Account","Email","Role","Category"],
+      ["When","Activity","Document","Original File","Shared With","Account","Email","Role","Category"],
       ...filtered.map(l=>[
         fmtDateTime(l.timestamp), ACTION_META[l.action]?.label||l.action, l.documentName,
-        l.originalFilename, l.name, l.email, roleLabel(l.role),
-        ALL_SECTIONS.find(s=>s.id===l.categoryId)?.label||l.categoryId||""
+        l.originalFilename, l.sharedWithSummary||"", l.name, l.email, roleLabel(l.role),
+        cats.find(s=>s.id===l.categoryId)?.name||ALL_SECTIONS.find(s=>s.id===l.categoryId)?.label||l.categoryId||""
       ])
     ];
     const blob=new Blob(["\uFEFF"+rows.map(r=>r.map(esc).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});
@@ -1016,6 +1501,7 @@ function RecordOfAccess({refresh,onRefresh,notify}) {
       <div className="stat"><div className="stat-icon"><History/></div><div><small>Total Activities</small><strong>{counts.total}</strong></div></div>
       <div className="stat"><div className="stat-icon"><Download/></div><div><small>Downloads</small><strong>{counts.downloads}</strong></div></div>
       <div className="stat"><div className="stat-icon"><ExternalLink/></div><div><small>Links Opened</small><strong>{counts.opens}</strong></div></div>
+      <div className="stat"><div className="stat-icon"><Share2/></div><div><small>Shared</small><strong>{counts.shares}</strong></div></div>
       <div className="stat"><div className="stat-icon"><Trash2/></div><div><small>Deletions</small><strong>{counts.deletes}</strong></div></div>
     </div>
 
@@ -1031,6 +1517,7 @@ function RecordOfAccess({refresh,onRefresh,notify}) {
           <option value="">All Activities</option>
           <option value={ACTIONS.DOWNLOAD}>Downloaded</option>
           <option value={ACTIONS.OPEN}>Opened Link</option>
+          <option value={ACTIONS.SHARE}>Shared</option>
           <option value={ACTIONS.DELETE}>Deleted</option>
         </select>
         <select value={account} onChange={e=>setAccount(e.target.value)} title="Filter by account email">
@@ -1052,11 +1539,11 @@ function RecordOfAccess({refresh,onRefresh,notify}) {
               <tbody>{filtered.map(l=><tr key={l.id}>
                 <td><b className="audit-when">{fmtDateTime(l.timestamp)}</b><small>{(l.timestamp||"").slice(0,10)}</small></td>
                 <td><ActionBadge action={l.action}/></td>
-                <td><div className="audit-doc"><span className="file-icon">{iconFor({isLink:l.isLink,linkType:l.isLink?"link":"",originalFilename:l.originalFilename||l.documentName})}</span><div><b>{l.documentName}</b><small>{l.originalFilename||(l.isLink?"External link":"—")}</small></div></div></td>
+                <td><div className="audit-doc"><span className="file-icon">{l.itemType==="folder"?<Folder/>:iconFor({isLink:l.isLink,linkType:l.isLink?"link":"",originalFilename:l.originalFilename||l.documentName})}</span><div><b>{l.documentName}</b><small>{l.sharedWithSummary?`Shared with: ${l.sharedWithSummary}`:(l.originalFilename||(l.isLink?"External link":"—"))}</small></div></div></td>
                 <td><div className="audit-account"><span className="mini-avatar">{l.initials||"?"}</span><div><b>{l.name}</b><small>{l.userId}</small></div></div></td>
                 <td><span className="audit-email">{l.email}</span></td>
                 <td><span className="role-pill">{roleLabel(l.role)}</span></td>
-                <td><small>{ALL_SECTIONS.find(s=>s.id===l.categoryId)?.label||l.categoryId||"—"}</small></td>
+                <td><small>{cats.find(s=>s.id===l.categoryId)?.name||ALL_SECTIONS.find(s=>s.id===l.categoryId)?.label||l.categoryId||"—"}</small></td>
               </tr>)}</tbody>
             </table></div>
       }
