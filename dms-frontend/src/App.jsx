@@ -15,8 +15,10 @@ import { exportBackup, importBackup } from "./services/backup";
 import { checkAgreementExpiry } from "./services/agreementReminder";
 import { logAccess, getAccessLog, ACTIONS, ACTION_META } from "./services/auditService";
 import { searchDocuments, tokenize } from "./utils/search";
-import mammoth from "mammoth";
-import * as XLSX from "xlsx";
+import {
+  CustomPdfViewer, ExcelSheetViewer, DocxPaperViewer,
+  ImageViewer, TextPaperViewer, PptxSlideViewer, MediaViewer, UnsupportedViewer
+} from "./components/DocumentViewer";
 
 const AUTH_KEY  = "dms-auth";
 const USERS_KEY = "dms-users";
@@ -824,7 +826,7 @@ function FolderPage({docs,folders,cats,onRefresh,notify,perm}) {
 
 function SearchPage({docs,folders,cats,onRefresh,notify,perm}) {const [q,setQ]=useState(""),[category,setCategory]=useState(""),[type,setType]=useState(""),[status,setStatus]=useState(""); const dq=useDeferredValue(q); const results=useMemo(()=>{const x=dq.trim(); const filtered=docs.filter(d=>(!category||d.categoryId===category)&&(!type||d.fileType?.toLowerCase().includes(type.toLowerCase()))&&(!status||d.processingStatus===status)); if(!x&&!category&&!type&&!status) return [...filtered].sort((a,b)=>(b.uploadedAt||"").localeCompare(a.uploadedAt||"")).slice(0,2); return searchDocuments(filtered, x, folders)},[docs,folders,dq,category,type,status]); return <><PageHeading title="Global Search" subtitle="Search filename, extracted text, tags and metadata across every category">{perm.canUpload&&<UploadButton onDone={onRefresh} notify={notify}/>}</PageHeading>
  <div className="search-hero"><Search/><input autoFocus value={q} onChange={e=>setQ(e.target.value)} placeholder="Search documents, text, tags, circular numbers..." /></div>
- <div className="filters"><select value={category} onChange={e=>setCategory(e.target.value)}><option value="">All Categories</option>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select><select value={type} onChange={e=>setType(e.target.value)}><option value="">All File Types</option>{["pdf","docx","xlsx","xls","jpg","jpeg","png","link"].map(x=><option key={x}>{x}</option>)}</select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">All Statuses</option><option>Completed ✓</option><option>Linked</option><option>Text Extraction Failed</option></select><span className="result-count">{results.length} result{results.length!==1?"s":""}</span></div>
+ <div className="filters"><select value={category} onChange={e=>setCategory(e.target.value)}><option value="">All Categories</option>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select><select value={type} onChange={e=>setType(e.target.value)}><option value="">All File Types</option>{["pdf","docx","xlsx","xls","pptx","ppt","csv","txt","jpg","jpeg","png","link"].map(x=><option key={x}>{x}</option>)}</select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">All Statuses</option><option>Completed ✓</option><option>Linked</option><option>Text Extraction Failed</option></select><span className="result-count">{results.length} result{results.length!==1?"s":""}</span></div>
  <section className="panel"><DocumentTable docs={results} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/></section></> }
 
 function DocumentTable({docs,folders,cats,query="",onRefresh,notify,perm={}}) {
@@ -887,11 +889,11 @@ function openLink(d){
   if(d?.linkUrl){ logAccess(ACTIONS.OPEN, d); window.open(d.linkUrl,"_blank","noopener,noreferrer"); }
 }
 
-function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=useParams(); const d=docs.find(x=>x.id===id); const [editing,setEditing]=useState(false); const [preview,setPreview]=useState(false); const [sharing,setSharing]=useState(false); const [busy,setBusy]=useState(false); if(!d)return <Empty title="Document not found" text="The document may have been deleted."/>; const folder=folders.find(f=>f.id===d.folderId); const ext=d.isLink?(d.linkType||"link"):d.originalFilename.split(".").pop().toLowerCase(); const dp=getEffectiveItemPerms(d,perm,folders,false);
+function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=useParams(); const d=docs.find(x=>x.id===id); const [editing,setEditing]=useState(false); const [preview,setPreview]=useState(false); const [sharing,setSharing]=useState(false); const [busy,setBusy]=useState(false); const targetFolderId=d?.subfolderId||d?.folderId; const folder=folders.find(f=>f.id===targetFolderId); const folderTrail=useMemo(()=>{if(!targetFolderId)return[];const trail=[],seen=new Set();let curr=folders.find(f=>f.id===targetFolderId);while(curr&&!seen.has(curr.id)){seen.add(curr.id);trail.unshift(curr);curr=curr.parentFolderId?folders.find(f=>f.id===curr.parentFolderId):null;}return trail;},[targetFolderId,folders]); if(!d)return <Empty title="Document not found" text="The document may have been deleted."/>; const ext=d.isLink?(d.linkType||"link"):d.originalFilename.split(".").pop().toLowerCase(); const dp=getEffectiveItemPerms(d,perm,folders,false); const hasCatAccess=perm.isAdmin||(perm.sections||[]).includes(d.categoryId);
  const saveMeta=async e=>{e.preventDefault(); const fd=new FormData(e.currentTarget); if(!(await askConfirm({ title:"Save Changes", message:`Save changes to "${fd.get("name")||d.documentName}"?`, confirmText:"Save Changes" }))) return; Object.assign(d,{documentName:fd.get("name"),documentDate:fd.get("date"),tags:fd.get("tags").split(",").map(x=>x.trim()).filter(Boolean),updatedAt:new Date().toISOString()}); if(d.isLink&&fd.get("linkUrl"))d.linkUrl=fd.get("linkUrl"); if(d.categoryId==="agreement")Object.assign(d,{applicationStartDate:fd.get("appStart"),applicationEndDate:fd.get("appEnd"),agreementType:fd.get("agreementType"),partyToAgreement:fd.get("agreementParty")}); await put("documents",d); setEditing(false); onRefresh(); notify("Document information updated.");};
  const removeIt=async()=>{if(await askConfirm({ title:"Delete Document", message:"Are you sure you want to delete this document?", confirmText:"Delete", danger:true })){await logAccess(ACTIONS.DELETE, d);await deleteDocument(d.id);onRefresh();notify("Document deleted.");}}
  const reprocess=async()=>{if(d.isLink){notify("Links cannot be reprocessed.","error");return;} setBusy(true); await reprocessDocument(d,s=>{}); setBusy(false); onRefresh(); notify(d.processingStatus==="Completed ✓"?"Text extraction completed.":"Text extraction failed.","success");};
- return <><div className="breadcrumbs"><NavLink to={"/category/"+d.categoryId}>Workspace</NavLink><ChevronRight/><span>{folder?.name||"Folder"}</span><ChevronRight/><span>{d.documentName}</span></div>
+ return <><div className="breadcrumbs"><NavLink to={hasCatAccess?("/category/"+d.categoryId):"/shared"}>{hasCatAccess?"Workspace":"Shared Folders"}</NavLink>{folderTrail.map(f=><React.Fragment key={f.id}><ChevronRight/><NavLink to={"/folder/"+f.id}>{f.name}</NavLink></React.Fragment>)}<ChevronRight/><span>{d.documentName}</span></div>
  <div className="detail-layout"><section className="panel detail"><div className="detail-top"><div className="large-file-icon">{iconFor(d)}</div><div><span className="type">{ext.toUpperCase()}</span><h1>{d.documentName}</h1><p>{d.isLink?(d.linkUrl||"External link"):(d.originalFilename)}</p></div><div className="detail-actions">
  {d.isLink?(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canView&&<button className="secondary" onClick={()=>openLink(d)}><ExternalLink/> Open Link</button>}</>):(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canDownload&&<button className="secondary" onClick={()=>downloadDoc(d)}><Download/> Download</button>}</>)}
  {dp.canEdit&&<button className="secondary" onClick={()=>setEditing(!editing)}><Pencil/> Edit</button>}
@@ -904,91 +906,57 @@ function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=
  </section></div>{preview&&<PreviewModal d={d} ext={ext} close={()=>setPreview(false)}/>}{sharing&&<ShareModal item={d} itemType="document" folders={folders} perm={perm} close={()=>setSharing(false)} onDone={onRefresh} notify={notify}/>}</> }
 
 function PreviewModal({d,ext,close}) {
-  const [docxContent, setDocxContent] = useState('');
-  const [excelData, setExcelData] = useState(null);
-  const [loading, setLoading] = useState(false);
   const [url, setUrl] = useState("");
 
-  // Create object URL once and revoke on unmount
   useEffect(() => {
-    if(!d.fileBlob){setUrl(d.linkUrl||"");return;} const objectUrl = URL.createObjectURL(d.fileBlob);
+    if (!d.fileBlob) { setUrl(d.linkUrl || ""); return; }
+    const objectUrl = URL.createObjectURL(d.fileBlob);
     setUrl(objectUrl);
     return () => URL.revokeObjectURL(objectUrl);
-  }, [d.fileBlob]);
+  }, [d.fileBlob, d.linkUrl]);
 
-  useEffect(()=>{
-    if(!d.fileBlob) return;
-    if (ext === "docx") {
-      setLoading(true);
-      d.fileBlob.arrayBuffer().then(arrayBuffer => {
-        return mammoth.convertToHtml({arrayBuffer});
-      }).then(result => {
-        setDocxContent(result.value);
-        setLoading(false);
-      }).catch(error => {
-        console.error('DOCX preview error:', error);
-        setDocxContent('<p>Failed to load document content. This may not be a valid DOCX file.</p>');
-        setLoading(false);
-      });
-    } else if (["xls", "xlsx"].includes(ext)) {
-      setLoading(true);
-      d.fileBlob.arrayBuffer().then(buffer => {
-        const workbook = XLSX.read(buffer, {type: 'array'});
-        const sheets = {};
-        workbook.SheetNames.forEach(name => {
-          sheets[name] = XLSX.utils.sheet_to_html(workbook.Sheets[name]);
-        });
-        setExcelData(sheets);
-        setLoading(false);
-      }).catch(error => {
-        console.error('Excel preview error:', error);
-        setExcelData({'Error': '<p>Failed to load spreadsheet. This may not be a valid Excel file.</p>'});
-        setLoading(false);
-      });
-    }
-  }, [ext, d.fileBlob]);
-  
+  const isImg = ["jpg","jpeg","png","gif","webp","bmp","svg","ico","avif"].includes(ext);
+  const isSheet = ["xls","xlsx","xlsm","xlsb","ods","csv","tsv"].includes(ext);
+  const isPpt = ["pptx","ppt"].includes(ext);
+  const isVideo = ["mp4","webm","mov","mkv","avi"].includes(ext);
+  const isAudio = ["mp3","wav","ogg","m4a","aac","flac"].includes(ext);
+  const isText = ["txt","md","json","xml","html","htm","css","js","ts","jsx","tsx","log","yaml","yml","ini","rtf"].includes(ext) || d.fileType?.startsWith("text/");
+
   return createPortal(
-    <div className="modal-backdrop">
-      <div className="modal preview-modal">
+    <div className="modal-backdrop" onClick={close}>
+      <div className="modal preview-modal" onClick={e=>e.stopPropagation()}>
         <div className="modal-head">
-          <div><b>Preview</b><span>{d.originalFilename}</span></div>
-          <button className="icon-btn" onClick={close}><X/></button>
+          <div style={{minWidth:0}}>
+            <b>{d.documentName || "Preview"}</b>
+            <span>{d.originalFilename || d.linkUrl || ""}</span>
+          </div>
+          <button type="button" className="icon-btn" onClick={close}><X/></button>
         </div>
         <div className="preview-body">
-          {d.isLink ? (d.linkType==="image" ? (<div className="image-preview"><img src={d.linkUrl} alt={d.documentName} className="preview-image"/></div>) : (<div className="preview-fallback"><ExternalLink/><h3>External link</h3><p>This document is stored at an external link.</p><a className="primary" href={d.linkUrl} target="_blank" rel="noreferrer"><ExternalLink/> Open Link</a></div>)) : loading || !url ? (
-            <div className="preview-loading">
-              <div className="loading-spinner"></div>
-              <p>Loading preview...</p>
-            </div>
+          {d.isLink ? (
+            d.linkType==="image"
+              ? <ImageViewer url={d.linkUrl} title={d.documentName}/>
+              : <UnsupportedViewer d={d}/>
+          ) : !d.fileBlob ? (
+            <div className="preview-loading"><div className="loading-spinner"/><p>Loading preview…</p></div>
           ) : ext === "pdf" ? (
-            <iframe src={url} title="PDF preview" className="pdf-preview"/>
-          ) : ["jpg","jpeg","png","gif","webp","bmp"].includes(ext) ? (
-            <div className="image-preview">
-              <img src={url} alt={d.documentName} className="preview-image"/>
-            </div>
+            <CustomPdfViewer fileBlob={d.fileBlob}/>
+          ) : isImg ? (
+            url ? <ImageViewer url={url} title={d.documentName || d.originalFilename}/> : <div className="preview-loading"><div className="loading-spinner"/></div>
           ) : ext === "docx" ? (
-            <div className="docx-preview" dangerouslySetInnerHTML={{__html: docxContent}} />
-          ) : ["xls", "xlsx"].includes(ext) ? (
-            <div className="excel-preview">
-              {excelData && Object.keys(excelData).map(sheetName => (
-                <div key={sheetName} className="excel-sheet">
-                  <h4 className="sheet-title">Sheet: {sheetName}</h4>
-                  <div className="sheet-content" dangerouslySetInnerHTML={{__html: excelData[sheetName]}} />
-                </div>
-              ))}
-            </div>
-          ) : ext === "txt" ? (
-            <pre className="text-preview">{d.extractedText}</pre>
+            <DocxPaperViewer fileBlob={d.fileBlob} fallbackText={d.extractedText}/>
+          ) : isSheet ? (
+            <ExcelSheetViewer fileBlob={d.fileBlob}/>
+          ) : isPpt ? (
+            <PptxSlideViewer fileBlob={d.fileBlob} fallbackText={d.extractedText}/>
+          ) : isVideo ? (
+            url ? <MediaViewer url={url} kind="video" title={d.documentName || d.originalFilename}/> : <div className="preview-loading"><div className="loading-spinner"/></div>
+          ) : isAudio ? (
+            url ? <MediaViewer url={url} kind="audio" title={d.documentName || d.originalFilename}/> : <div className="preview-loading"><div className="loading-spinner"/></div>
+          ) : isText ? (
+            <TextPaperViewer text={d.extractedText} fileBlob={d.fileBlob}/>
           ) : (
-            <div className="preview-fallback">
-              <FileText/>
-              <h3>Browser preview</h3>
-              <p>A native preview is not available for this file type.</p>
-              <button className="primary" onClick={()=>downloadDoc(d)}>
-                <Download/> Download original
-              </button>
-            </div>
+            <UnsupportedViewer d={d}/>
           )}
         </div>
       </div>
@@ -1082,9 +1050,9 @@ function AgreementUploadModal({categoryId,folderId,close,onDone,notify}) {
           <label className="dropzone">
             {file
               ? <><CheckCircle2/><b>{file.name}</b><span>{fmtSize(file.size)} • click to replace</span></>
-              : <><UploadCloud/><b>Drop the agreement file here</b><span>or click to browse • PDF, DOCX, XLSX, JPG, PNG</span></>
+              : <><UploadCloud/><b>Drop the agreement file here</b><span>or click to browse • PDF, Word, Excel, PowerPoint, Images &amp; more</span></>
             }
-            <input type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png"
+            <input type="file"
               onChange={e=>{const f=e.target.files[0];setFile(f);if(f&&!agreementName)setAgreementName(f.name.replace(/\.[^.]+$/,""));}}/>
           </label>
 
@@ -1153,7 +1121,7 @@ function UploadModal({categoryId,folderId,documentOnly=false,close,onDone,notify
     const metadata={documentName:name||file.name,documentDate:date,categoryId:cat,folderId:folder,subfolderId:sub,tags:tags.split(",").map(x=>x.trim()).filter(Boolean)};
     if(cat==="agreement"&&!documentOnly)Object.assign(metadata,{applicationStartDate:appStart,applicationEndDate:appEnd,agreementType:agreementType.trim(),partyToAgreement:agreementParty.trim()});
     setBusy(true); try{await saveDocument({file,metadata,onStatus:setStatus}); notify("Document uploaded successfully."); onDone(); close()}catch(err){notify(err.message||"Upload failed.","error")}finally{setBusy(false)}};
- return createPortal(<div className="modal-backdrop"><div className="modal"><div className="modal-head"><div><b>Upload Document</b><span>Save a file to this browser workspace</span></div><button className="icon-btn" onClick={close}><X/></button></div><form onSubmit={submit} className="modal-body"><label className="dropzone">{file?<><CheckCircle2/><b>{file.name}</b><span>{fmtSize(file.size)} • click to replace</span></>:<><UploadCloud/><b>Drop a document here</b><span>or click to browse • PDF, DOCX, XLSX, JPG, PNG</span></>}<input type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png" onChange={e=>{const f=e.target.files[0];setFile(f);if(f&&!name)setName(f.name.replace(/\.[^.]+$/,""))}}/></label>
+ return createPortal(<div className="modal-backdrop"><div className="modal"><div className="modal-head"><div><b>Upload Document</b><span>Save a file to this browser workspace</span></div><button className="icon-btn" onClick={close}><X/></button></div><form onSubmit={submit} className="modal-body"><label className="dropzone">{file?<><CheckCircle2/><b>{file.name}</b><span>{fmtSize(file.size)} • click to replace</span></>:<><UploadCloud/><b>Drop a document here</b><span>or click to browse • PDF, Word, Excel, PowerPoint, Images &amp; more</span></>}<input type="file" onChange={e=>{const f=e.target.files[0];setFile(f);if(f&&!name)setName(f.name.replace(/\.[^.]+$/,""))}}/></label>
  <div className="form-grid"><label>Document Name<input value={name} onChange={e=>setName(e.target.value)} required/></label><label>Document Date<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!folderId&&<><label>Category<select value={cat} onChange={e=>{setCat(e.target.value);setFolder("")}}>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Main Folder<select value={folder} onChange={e=>{setFolder(e.target.value);setSub("")}} required><option value="">Select folder</option>{main.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label><label>Subfolder (optional)<select value={sub} onChange={e=>setSub(e.target.value)}><option value="">No subfolder</option>{subs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label></>}<label>Tags<input value={tags} onChange={e=>setTags(e.target.value)} placeholder="Board, Compliance, 2026"/></label>
  {cat==="agreement"&&!documentOnly&&<>
    <label>Application Start Date<input type="date" value={appStart} onChange={e=>setAppStart(e.target.value)} required/></label>
