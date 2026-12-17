@@ -50,6 +50,16 @@ nav kbd{margin-left:auto;border:1px solid #e0e5ec;border-radius:4px;font-size:9p
 .sidebar-admin-link svg{width:17px;height:17px}
 .sidebar-admin-link:hover{background:#f5f7fb;color:#000}
 .sidebar-admin-link.active{background:#ffe8ea;color:#e63847;font-weight:600}
+.sidebar-pwd-btn{width:100%;border:0;background:transparent;text-align:left;cursor:pointer}
+:root[data-theme="dark"] .sidebar-pwd-btn{color:var(--dark-text-secondary)}
+:root[data-theme="dark"] .sidebar-pwd-btn:hover{background:var(--dark-bg-tertiary);color:var(--dark-text-primary)}
+.pwd-input-wrap{position:relative;display:flex;align-items:center}
+.pwd-input-wrap input{padding-right:38px}
+.pwd-toggle{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:28px;height:28px;padding:0;border:0;background:transparent;color:#667085;border-radius:6px;display:grid;place-items:center;cursor:pointer;transition:color 0.15s ease,background 0.15s ease}
+.pwd-toggle:hover{color:#e63847;background:#f3f5f8}
+.pwd-toggle svg{width:16px;height:16px}
+:root[data-theme="dark"] .pwd-toggle{color:var(--dark-text-secondary)}
+:root[data-theme="dark"] .pwd-toggle:hover{color:var(--dark-accent-hover);background:var(--dark-bg-tertiary)}
 .sidebar-user{display:flex;align-items:center;gap:10px;padding:10px 11px;border-radius:10px;background:#f5f7fb;border:1px solid #edf0f5;margin-top:4px}
 .sidebar-avatar{width:32px;height:32px;border-radius:50%;background:#e63847;color:#fff;display:grid;place-items:center;font-size:10px;font-weight:700;flex:none}
 .sidebar-user-info{min-width:0}
@@ -1112,6 +1122,25 @@ a.primary,a.secondary{text-decoration:none}
 .slide-images{display:flex;flex-wrap:wrap;gap:12px;margin-top:6px}
 .slide-images img{max-width:100%;max-height:300px;object-fit:contain;border-radius:6px;border:1px solid #e5e9f1}
 .slide-notes{width:min(860px,100%);background:#fff;border:1px solid #dfe4ec;border-radius:8px;padding:12px 16px;font-size:12px;color:#475467;line-height:1.5}
+
+/* ── Upload Progress Animation ─────────────────────────── */
+@keyframes uploadFloat{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-3px) scale(1.06)}}
+@keyframes uploadShimmer{0%{transform:translateX(-100%)}100%{transform:translateX(260%)}}
+.upload-progress-card{margin-top:14px;padding:12px 14px;border-radius:10px;background:#f8fafc;border:1px solid #e2e6ed;display:flex;flex-direction:column;gap:10px;animation:fadeIn 0.2s ease-out}
+.upload-progress-head{display:flex;align-items:center;gap:10px}
+.upload-anim-icon{width:34px;height:34px;border-radius:9px;background:#ffe8ea;color:#e63847;display:grid;place-items:center;flex-shrink:0}
+.upload-anim-icon svg{width:18px;height:18px;animation:uploadFloat 1.1s ease-in-out infinite}
+.upload-progress-copy{flex:1;min-width:0}
+.upload-progress-copy b{display:block;font-size:12px;color:#101828;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upload-progress-copy span{display:block;font-size:11px;color:#667085;margin-top:1px}
+.upload-pct{font-size:11px;font-weight:700;color:#e63847;background:#ffe8ea;padding:3px 8px;border-radius:999px;flex-shrink:0}
+.upload-bar-track{height:6px;width:100%;background:#e5e9f1;border-radius:999px;overflow:hidden;position:relative}
+.upload-bar-fill{height:100%;background:linear-gradient(90deg,#e63847,#ff6b78);border-radius:999px;transition:width 0.25s ease}
+.upload-bar-fill.indeterminate{width:38%;animation:uploadShimmer 1.2s ease-in-out infinite}
+:root[data-theme="dark"] .upload-progress-card{background:var(--dark-bg-tertiary);border-color:var(--dark-border)}
+:root[data-theme="dark"] .upload-progress-copy b{color:var(--dark-text-primary)}
+:root[data-theme="dark"] .upload-progress-copy span{color:var(--dark-text-secondary)}
+:root[data-theme="dark"] .upload-bar-track{background:var(--dark-bg-secondary)}
 :root[data-theme="dark"] .slides-shell{background:#0b1220}
 :root[data-theme="dark"] .slides-rail{background:var(--dark-bg-secondary);border-color:var(--dark-border)}
 :root[data-theme="dark"] .slide-thumb{background:var(--dark-bg-tertiary);border-color:var(--dark-border);color:var(--dark-text-primary)}

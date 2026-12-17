@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Routes, Route, NavLink, Link, useNavigate, useLocation, useParams } from "react-router-dom";
 import {
   LayoutDashboard, Search, Wallet, Building2, FileText, Folder, Settings as SettingsIcon,
-  Upload, Plus, Menu, X, Download, Eye, Pencil, Move, Trash2, FolderPlus, ChevronRight,
+  Upload, Plus, Menu, X, Download, Eye, EyeOff, Pencil, Move, Trash2, FolderPlus, ChevronRight,
   File, FileSpreadsheet, Image, RefreshCw, Database, HardDrive, Tag, CheckCircle2, AlertCircle,
   Moon, Sun, MoreHorizontal, MoreVertical, ArrowLeft, Save, UploadCloud, LogOut, Lock, Mail, ScrollText,
   Link2, ExternalLink, Users, History, CalendarDays, ShieldCheck, Share2
@@ -23,6 +23,7 @@ import {
   sendPasswordResetLink,
   updatePassword,
 } from "./services/auth";
+import { supabase } from "./services/supabase";
 import {
   CustomPdfViewer, ExcelSheetViewer, DocxPaperViewer,
   ImageViewer, TextPaperViewer, PptxSlideViewer, MediaViewer, UnsupportedViewer
@@ -143,23 +144,28 @@ const DEFAULT_USERS = [
 function getUsers() {
   try {
     const stored = JSON.parse(localStorage.getItem(USERS_KEY)||"[]");
-    const adminIds = DEFAULT_USERS.filter(u=>u.role!=="employee").map(u=>u.id);
     const storedMap = new Map(stored.map(u=>[u.id, u]));
-    const defaults = DEFAULT_USERS.filter(u=>u.role!=="employee" || !storedMap.has(u.id));
-    const defaultIds = new Set(defaults.map(u=>u.id));
-    const extra = stored.filter(u=>!adminIds.includes(u.id) && !defaultIds.has(u.id));
+    const defaults = DEFAULT_USERS.map(u => storedMap.get(u.id) || u);
+    const defaultIds = new Set(DEFAULT_USERS.map(u=>u.id));
+    const extra = stored.filter(u=>!defaultIds.includes(u.id));
     return [...defaults, ...extra];
   } catch { return DEFAULT_USERS; }
 }
 
 function saveUsers(users) {
-  const adminIds = DEFAULT_USERS.filter(u=>u.role!=="employee").map(u=>u.id);
-  localStorage.setItem(USERS_KEY, JSON.stringify(users.filter(u=>!adminIds.includes(u.id))));
+  const defaultMap = new Map(DEFAULT_USERS.map(u=>[u.id, u]));
+  const toSave = users.filter(u => {
+    const def = defaultMap.get(u.id);
+    if (!def) return true;
+    return JSON.stringify(u) !== JSON.stringify(def);
+  });
+  localStorage.setItem(USERS_KEY, JSON.stringify(toSave));
 }
 
 function LoginPage({onLogin}) {
   const [email,setEmail]=useState("");
   const [password,setPassword]=useState("");
+  const [showPwd,setShowPwd]=useState(false);
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
 
@@ -213,13 +219,24 @@ function LoginPage({onLogin}) {
           </label>
           <label className="login-label">
             <Lock/> Password
-            <input
-              type="password"
-              value={password}
-              onChange={e=>setPassword(e.target.value)}
-              placeholder="Enter your password"
-              required
-            />
+            <div className="pwd-input-wrap">
+              <input
+                type={showPwd ? "text" : "password"}
+                value={password}
+                onChange={e=>setPassword(e.target.value)}
+                placeholder="Enter your password"
+                required
+              />
+              <button
+                type="button"
+                className="pwd-toggle"
+                onClick={()=>setShowPwd(v=>!v)}
+                aria-label={showPwd ? "Hide password" : "Show password"}
+                title={showPwd ? "Hide password" : "Show password"}
+              >
+                {showPwd ? <EyeOff/> : <Eye/>}
+              </button>
+            </div>
           </label>
           {error && <div className="login-error"><AlertCircle/>{error}</div>}
           <button className="primary login-btn" disabled={busy}>
@@ -324,7 +341,7 @@ function ResetPasswordPage({ onDone }) {
     try {
       await updatePassword(password);
       setDone(true);
-      setTimeout(()=>onDone(), 1800);
+      setTimeout(()=>onDone(), 1500);
     } catch (err) {
       setError(err?.message || "Could not update the password. The link may have expired — request a new one.");
     } finally {
@@ -341,7 +358,7 @@ function ResetPasswordPage({ onDone }) {
       {done ? (
         <div className="login-success">
           <CheckCircle2/>
-          <div><b>Password updated</b><p>Redirecting you to the dashboard…</p></div>
+          <div><b>Password updated</b><p>Redirecting you to sign in with your new password…</p></div>
         </div>
       ) : (
         <form className="login-form-inner" onSubmit={submit}>
@@ -387,13 +404,18 @@ function App() {
   const [dark,setDark]=useState(localStorage.getItem("dms-theme")==="dark"), [mobile,setMobile]=useState(false), [collapsed,setCollapsed]=useState(false);
   const [toast,setToast]=useState(null), [refresh,setRefresh]=useState(0);
 
-  const loggedIn = !!currentUser;
+  const [recoveryMode, setRecoveryMode] = useState(() =>
+    window.location.pathname === "/reset-password" ||
+    window.location.hash.includes("type=recovery") ||
+    window.location.search.includes("type=recovery")
+  );
+  const loggedIn = !!currentUser && !recoveryMode;
   const isSuperAdmin = currentUser?.role==="superadmin";
   const isAdmin = currentUser?.role==="admin" || isSuperAdmin;
   const perm = { ...(currentUser?.permissions || {}), isAdmin, userId: currentUser?.id };
   const navigate = useNavigate();
   const location = useLocation();
-  const authPage = location.pathname === "/forgot-password" || location.pathname === "/reset-password";
+  const authPage = location.pathname === "/forgot-password" || location.pathname === "/reset-password" || recoveryMode;
 
   const accessibleDocs = useMemo(() => {
     if (isAdmin) return docs;
@@ -422,9 +444,23 @@ function App() {
     return ()=>document.removeEventListener("contextmenu", handleContextMenu);
   },[loggedIn, navigate]);
 
-  // Restore a Supabase Auth session (including one created by a reset link)
+  // Detect Supabase PASSWORD_RECOVERY event so reset links always open ResetPasswordPage
   useEffect(()=>{
-    if (currentUser || !isSupabaseConfigured) return;
+    if (!isSupabaseConfigured || !supabase) return;
+    const { data: sub } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "PASSWORD_RECOVERY") {
+        setRecoveryMode(true);
+        localStorage.removeItem(AUTH_KEY);
+        setCurrentUser(null);
+        navigate("/reset-password", { replace: true });
+      }
+    });
+    return () => sub?.subscription?.unsubscribe();
+  },[navigate]);
+
+  // Restore a Supabase Auth session (never auto-login during password recovery)
+  useEffect(()=>{
+    if (currentUser || !isSupabaseConfigured || authPage) return;
     let active = true;
     restoreSession().then(u => {
       if (active && u) {
@@ -433,7 +469,7 @@ function App() {
       }
     }).catch(()=>{});
     return ()=>{ active = false; };
-  },[currentUser]);
+  },[currentUser, authPage]);
 
   const reminderChecked = React.useRef(false);
   const reload=()=>setRefresh(x=>x+1);
@@ -481,13 +517,13 @@ function App() {
 
   if(!loggedIn) {
     if (location.pathname === "/forgot-password") return <ForgotPasswordPage/>;
-    if (location.pathname === "/reset-password") return (
+    if (location.pathname === "/reset-password" || recoveryMode) return (
       <ResetPasswordPage onDone={async ()=>{
-        try {
-          const u = await restoreSession();
-          if (u) { localStorage.setItem(AUTH_KEY, JSON.stringify(u)); setCurrentUser(u); }
-        } catch {}
-        navigate("/", { replace: true });
+        if (isSupabaseConfigured) { try { await supabaseSignOut(); } catch {} }
+        localStorage.removeItem(AUTH_KEY);
+        setCurrentUser(null);
+        setRecoveryMode(false);
+        navigate("/login", { replace: true });
       }}/>
     );
     return <LoginPage onLogin={u=>{
@@ -504,7 +540,7 @@ function App() {
   };
 
   return <div className={"app"+(collapsed?" sidebar-collapsed":"")}>
-    <Sidebar mobile={mobile} close={()=>setMobile(false)} user={currentUser} isSuperAdmin={isSuperAdmin} cats={cats}/>
+    <Sidebar mobile={mobile} close={()=>setMobile(false)} user={currentUser} isSuperAdmin={isSuperAdmin} cats={cats} notify={notify}/>
     {mobile && <div className="scrim" onClick={()=>setMobile(false)}/>}
     <main className="main">
       <header className="header">
@@ -547,7 +583,70 @@ const SECTION_ICONS = {
   suresh: Folder,
 };
 
-function Sidebar({mobile,close,user,isSuperAdmin,cats=[]}) {
+function ChangePasswordModal({user, close, notify}) {
+  const [currentPwd, setCurrentPwd] = useState("");
+  const [newPwd,     setNewPwd]     = useState("");
+  const [confirmPwd, setConfirmPwd] = useState("");
+  const [error,      setError]      = useState("");
+  const [busy,       setBusy]       = useState(false);
+
+  const submit = async e => {
+    e.preventDefault();
+    setError("");
+    if (newPwd.length < 6) return setError("New password must be at least 6 characters.");
+    if (newPwd !== confirmPwd) return setError("New passwords do not match.");
+    if (!(await askConfirm({ title:"Change Password", message:"Update your account password?", confirmText:"Update Password" }))) return;
+
+    setBusy(true);
+    try {
+      if (isSupabaseConfigured) {
+        await supabaseSignIn(user.email, currentPwd);
+        await updatePassword(newPwd);
+      } else {
+        const all = getUsers();
+        const idx = all.findIndex(u => u.id === user.id || u.email === user.email);
+        if (idx < 0 || all[idx].password !== currentPwd) {
+          throw new Error("Current password is incorrect.");
+        }
+        all[idx] = { ...all[idx], password: newPwd };
+        saveUsers(all);
+      }
+      notify?.("Password changed successfully.");
+      close();
+    } catch (err) {
+      setError(err?.message || "Could not change password.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return createPortal(
+    <div className="modal-backdrop" onClick={close}>
+      <div className="modal small-modal" onClick={e=>e.stopPropagation()}>
+        <div className="modal-head">
+          <div><b>Change Password</b><span>{user?.email}</span></div>
+          <button type="button" className="icon-btn" onClick={close}><X/></button>
+        </div>
+        <form className="modal-body" onSubmit={submit}>
+          {error && <div className="login-error" style={{marginBottom:12}}><AlertCircle/>{error}</div>}
+          <div style={{display:"flex",flexDirection:"column",gap:12}}>
+            <label>Current Password<input type="password" value={currentPwd} onChange={e=>setCurrentPwd(e.target.value)} required autoFocus placeholder="Enter current password"/></label>
+            <label>New Password<input type="password" value={newPwd} onChange={e=>setNewPwd(e.target.value)} required minLength={6} placeholder="At least 6 characters"/></label>
+            <label>Confirm New Password<input type="password" value={confirmPwd} onChange={e=>setConfirmPwd(e.target.value)} required placeholder="Re-enter new password"/></label>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
+            <button className="primary" disabled={busy}><Lock/> {busy?"Updating…":"Update Password"}</button>
+          </div>
+        </form>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+function Sidebar({mobile,close,user,isSuperAdmin,cats=[],notify}) {
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
   const isAdminRole = user?.role==="admin"||user?.role==="superadmin";
   const allCats = cats.length ? cats : categoryDefs;
   const defaultOrder = new Map(categoryDefs.map((c,i)=>[c.id,i]));
@@ -602,8 +701,11 @@ function Sidebar({mobile,close,user,isSuperAdmin,cats=[]}) {
         )}
       </nav>
 
-      {/* ── Bottom: User card ── */}
+      {/* ── Bottom: Change Password & User card ── */}
       <div className="sidebar-bottom">
+        <button type="button" className="sidebar-admin-link sidebar-pwd-btn" onClick={()=>setChangePwdOpen(true)}>
+          <Lock/><span>Change Password</span>
+        </button>
         <div className="sidebar-user">
           <div className="sidebar-avatar">{user?.initials||"U"}</div>
           <div className="sidebar-user-info">
@@ -612,6 +714,7 @@ function Sidebar({mobile,close,user,isSuperAdmin,cats=[]}) {
           </div>
         </div>
       </div>
+      {changePwdOpen && <ChangePasswordModal user={user} close={()=>setChangePwdOpen(false)} notify={notify}/>}
     </aside>
   );
 }
@@ -1148,6 +1251,29 @@ function PreviewModal({d,ext,close}) {
   );
 }
 
+function UploadProgress({status, fileName}) {
+  const m = String(status || "").match(/(\d+)%/);
+  const pct = m ? Math.min(100, Math.max(8, parseInt(m[1], 10))) : null;
+  return (
+    <div className="upload-progress-card">
+      <div className="upload-progress-head">
+        <span className="upload-anim-icon"><UploadCloud /></span>
+        <div className="upload-progress-copy">
+          <b>{fileName || "Uploading file…"}</b>
+          <span>{status || "Uploading & processing…"}</span>
+        </div>
+        {pct !== null && <span className="upload-pct">{pct}%</span>}
+      </div>
+      <div className="upload-bar-track">
+        <div
+          className={"upload-bar-fill " + (pct === null ? "indeterminate" : "")}
+          style={pct !== null ? { width: `${pct}%` } : undefined}
+        />
+      </div>
+    </div>
+  );
+}
+
 function UploadButton({categoryId,folderId,compact,asDocument,onDone,notify}) {
   const [open,setOpen]=useState(false);
   const label=asDocument||categoryId!=="agreement"?"Document":"Agreement";
@@ -1279,10 +1405,10 @@ function AgreementUploadModal({categoryId,folderId,close,onDone,notify}) {
             </>}
           </div>
 
-          {status && <div className="processing"><RefreshCw className="spin"/>{status}</div>}
+          {busy && <UploadProgress status={status} fileName={file?.name}/>}
           <div className="modal-actions">
-            <button type="button" className="secondary" onClick={close}>Cancel</button>
-            <button className="primary" disabled={busy||!file}>{busy?"Processing…":"Upload Agreement"}</button>
+            <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
+            <button className="primary" disabled={busy||!file}>{busy?<><RefreshCw className="spin"/> Uploading…</>:"Upload Agreement"}</button>
           </div>
         </form>
       </div>
@@ -1313,7 +1439,7 @@ function UploadModal({categoryId,folderId,documentOnly=false,close,onDone,notify
    <label>Party to the Agreement<input value={agreementParty} onChange={e=>setAgreementParty(e.target.value)} placeholder="e.g. Vendor / Partner name" required/></label>
  </>}
  </div>
- {status&&<div className="processing"><RefreshCw className="spin"/>{status}</div>}<div className="modal-actions"><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy||!file}>{busy?"Processing…":"Upload & Process"}</button></div></form></div></div>, document.body) }
+ {busy&&<UploadProgress status={status} fileName={file?.name}/>}<div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button><button className="primary" disabled={busy||!file}>{busy?<><RefreshCw className="spin"/> Uploading…</>:"Upload & Process"}</button></div></form></div></div>, document.body) }
 
 function CreateFolder({categoryId,onDone,notify}) {const [open,setOpen]=useState(false); return <>{<button className="secondary" onClick={()=>setOpen(true)}><FolderPlus/> Create Folder</button>}{open&&<FolderModal categoryId={categoryId} close={()=>setOpen(false)} onDone={onDone} notify={notify}/>}</>}
 function CreateSubfolder({parentId,categoryId,onDone,notify}) {const [open,setOpen]=useState(false); return <>{<button className="secondary" onClick={()=>setOpen(true)}><Plus/> Create Subfolder</button>}{open&&<FolderModal categoryId={categoryId} parentId={parentId} close={()=>setOpen(false)} onDone={onDone} notify={notify}/>}</>}
