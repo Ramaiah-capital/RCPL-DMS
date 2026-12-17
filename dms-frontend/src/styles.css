@@ -53,11 +53,13 @@ nav kbd{margin-left:auto;border:1px solid #e0e5ec;border-radius:4px;font-size:9p
 .sidebar-pwd-btn{width:100%;border:0;background:transparent;text-align:left;cursor:pointer}
 :root[data-theme="dark"] .sidebar-pwd-btn{color:var(--dark-text-secondary)}
 :root[data-theme="dark"] .sidebar-pwd-btn:hover{background:var(--dark-bg-tertiary);color:var(--dark-text-primary)}
-.pwd-input-wrap{position:relative;display:flex;align-items:center}
-.pwd-input-wrap input{padding-right:38px}
+.pwd-input-wrap{position:relative;display:flex;align-items:center;width:100%}
+.pwd-input-wrap input{width:100%;padding-right:40px}
+.modal-body .pwd-input-wrap{margin-top:5px}
+.modal-body .pwd-input-wrap input{margin-top:0}
 .pwd-toggle{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:28px;height:28px;padding:0;border:0;background:transparent;color:#667085;border-radius:6px;display:grid;place-items:center;cursor:pointer;transition:color 0.15s ease,background 0.15s ease}
 .pwd-toggle:hover{color:#e63847;background:#f3f5f8}
-.pwd-toggle svg{width:16px;height:16px}
+.login-label .pwd-toggle svg,.pwd-toggle svg{display:block;width:16px;height:16px}
 :root[data-theme="dark"] .pwd-toggle{color:var(--dark-text-secondary)}
 :root[data-theme="dark"] .pwd-toggle:hover{color:var(--dark-accent-hover);background:var(--dark-bg-tertiary)}
 .sidebar-user{display:flex;align-items:center;gap:10px;padding:10px 11px;border-radius:10px;background:#f5f7fb;border:1px solid #edf0f5;margin-top:4px}
@@ -1141,6 +1143,45 @@ a.primary,a.secondary{text-decoration:none}
 :root[data-theme="dark"] .upload-progress-copy b{color:var(--dark-text-primary)}
 :root[data-theme="dark"] .upload-progress-copy span{color:var(--dark-text-secondary)}
 :root[data-theme="dark"] .upload-bar-track{background:var(--dark-bg-secondary)}
+
+/* ── Pagination Bar ────────────────────────────────────── */
+.pagination-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 16px;border-top:1px solid #edf0f5;background:#fafbfc}
+.pagination-info{display:flex;align-items:center;gap:14px;font-size:12px;color:#667085}
+.pagination-info b{color:#101828}
+.page-size-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#667085;margin:0}
+.page-size-select{border:1px solid #dfe4ec;background:#fff;color:#101828;border-radius:7px;padding:4px 8px;font-size:12px;font-weight:600;outline:none;cursor:pointer}
+.pagination-controls{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.page-btn{display:inline-flex;align-items:center;gap:4px;min-width:32px;height:32px;padding:0 10px;border:1px solid #dfe4ec;background:#fff;color:#344054;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;transition:all 0.15s ease}
+.page-btn:hover:not(:disabled){border-color:#e63847;color:#e63847;background:#fff5f5}
+.page-btn.active{background:#e63847;border-color:#e63847;color:#fff}
+.page-btn:disabled{opacity:0.45;cursor:not-allowed}
+.page-btn svg{width:14px;height:14px}
+.page-ellipsis{padding:0 6px;font-size:12px;color:#98a2b3}
+:root[data-theme="dark"] .pagination-bar{background:var(--dark-bg-secondary);border-color:var(--dark-border)}
+:root[data-theme="dark"] .pagination-info,
+:root[data-theme="dark"] .page-size-wrap{color:var(--dark-text-secondary)}
+:root[data-theme="dark"] .pagination-info b{color:var(--dark-text-primary)}
+:root[data-theme="dark"] .page-size-select,
+:root[data-theme="dark"] .page-btn{background:var(--dark-bg-tertiary);border-color:var(--dark-border);color:var(--dark-text-primary)}
+:root[data-theme="dark"] .page-btn.active{background:#e63847;border-color:#e63847;color:#fff}
+
+/* ── Multi-file Upload Step Bar ────────────────────────── */
+.upload-step-bar{display:flex;align-items:center;gap:10px;padding:9px 12px;margin-bottom:14px;border-radius:9px;background:#f8fafc;border:1px solid #e2e6ed}
+.upload-step-pill{font-size:11px;font-weight:700;color:#e63847;background:#ffe8ea;padding:3px 9px;border-radius:999px;flex-shrink:0}
+.upload-step-file{flex:1;min-width:0;font-size:12px;font-weight:600;color:#344054;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upload-step-dots{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.step-dot{width:8px;height:8px;padding:0;border:0;border-radius:50%;background:#cbd3df;cursor:pointer;transition:all 0.15s ease}
+.step-dot.active{width:18px;border-radius:999px;background:#e63847}
+:root[data-theme="dark"] .upload-step-bar{background:var(--dark-bg-tertiary);border-color:var(--dark-border)}
+:root[data-theme="dark"] .upload-step-file{color:var(--dark-text-primary)}
+
+/* ── Deleting Animations ───────────────────────────────── */
+@keyframes rowFadeOut{0%{opacity:1;transform:translateX(0);background:rgba(230,56,71,0.08)}100%{opacity:0;transform:translateX(-18px);background:rgba(230,56,71,0.14)}}
+@keyframes cardFadeOut{0%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(0.94)}}
+.row-deleting{animation:rowFadeOut 0.28s ease-out forwards;pointer-events:none}
+.card-deleting{animation:cardFadeOut 0.28s ease-out forwards;pointer-events:none;border-color:#e63847 !important}
+.row-del-spin{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;color:#e63847}
+.row-del-spin svg{width:15px;height:15px}
 :root[data-theme="dark"] .slides-shell{background:#0b1220}
 :root[data-theme="dark"] .slides-rail{background:var(--dark-bg-secondary);border-color:var(--dark-border)}
 :root[data-theme="dark"] .slide-thumb{background:var(--dark-bg-tertiary);border-color:var(--dark-border);color:var(--dark-text-primary)}

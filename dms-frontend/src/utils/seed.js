@@ -17,31 +17,39 @@ const folderDefs = [
 ];
 
 export async function initialize() {
-  // Upsert all category definitions so new categories are always added
-  for (const c of categoryDefs) await put("categories", c);
-
-  const existingFolders = await all("folders");
+  if (sessionStorage.getItem("dms-seeded") === "1") return false;
+  let changed = false;
+  const [existingCats, existingFolders] = await Promise.all([all("categories"), all("folders")]);
+  const catIds = new Set(existingCats.map(c => c.id));
+  const missingCats = categoryDefs.filter(c => !catIds.has(c.id));
+  if (missingCats.length) {
+    changed = true;
+    await Promise.all(missingCats.map(c => put("categories", c)));
+  }
 
   if (!existingFolders.length) {
-    // Fresh install — seed all folders
-    for (const [categoryId, name] of folderDefs) {
-      await put("folders", {
+    changed = true;
+    await Promise.all(folderDefs.map(([categoryId, name]) =>
+      put("folders", {
         id: crypto.randomUUID(), name, categoryId,
         parentFolderId: null, description: "Default folder",
         createdAt: new Date().toISOString()
-      });
-    }
+      })
+    ));
   } else {
-    // Existing install — only seed folders for categories that have none yet
-    // This ensures Agreement folders appear for users who already had data
     const seededCategories = new Set(existingFolders.map(f => f.categoryId));
     const missingDefs = folderDefs.filter(([categoryId]) => !seededCategories.has(categoryId));
-    for (const [categoryId, name] of missingDefs) {
-      await put("folders", {
-        id: crypto.randomUUID(), name, categoryId,
-        parentFolderId: null, description: "Default folder",
-        createdAt: new Date().toISOString()
-      });
+    if (missingDefs.length) {
+      changed = true;
+      await Promise.all(missingDefs.map(([categoryId, name]) =>
+        put("folders", {
+          id: crypto.randomUUID(), name, categoryId,
+          parentFolderId: null, description: "Default folder",
+          createdAt: new Date().toISOString()
+        })
+      ));
     }
   }
+  sessionStorage.setItem("dms-seeded", "1");
+  return changed;
 }

@@ -1,4 +1,5 @@
-import { supabase, isSupabaseConfigured } from "./supabase";
+import { createClient } from "@supabase/supabase-js";
+import { supabase, isSupabaseConfigured, SUPABASE_URL, SUPABASE_ANON_KEY } from "./supabase";
 
 export { isSupabaseConfigured };
 
@@ -79,5 +80,79 @@ export async function sendPasswordResetLink(email, redirectTo) {
 export async function updatePassword(password) {
   if (!supabase) throw new Error("Supabase is not configured.");
   const { error } = await supabase.auth.updateUser({ password });
+  if (error) throw error;
+}
+
+/** List employee profiles from Supabase `profiles` table. */
+export async function listEmployeeProfiles() {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("profiles")
+    .select(PROFILE_COLUMNS)
+    .eq("role", "employee");
+  if (error) throw error;
+  return (data || []).map(p => ({
+    id: p.id,
+    email: (p.email || "").toLowerCase(),
+    name: p.name || "",
+    initials: p.initials || "U",
+    role: p.role || "employee",
+    permissions: typeof p.permissions === "string" ? JSON.parse(p.permissions) : (p.permissions || {}),
+  }));
+}
+
+/** Create an employee in Supabase Auth (without disturbing admin session) + `profiles` table. */
+export async function createEmployeeAccount({ email, password, name, initials, permissions }) {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const tempClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+  const cleanEmail = email.trim().toLowerCase();
+  const { data, error } = await tempClient.auth.signUp({
+    email: cleanEmail,
+    password,
+    options: { data: { name, initials } },
+  });
+  if (error) throw error;
+  const userId = data?.user?.id;
+  if (!userId) throw new Error("Supabase Auth did not return a user ID.");
+
+  const profileRow = {
+    id: userId,
+    email: cleanEmail,
+    name,
+    initials,
+    role: "employee",
+    permissions,
+  };
+  const { error: profErr } = await supabase
+    .from("profiles")
+    .upsert(profileRow, { onConflict: "id" });
+  if (profErr) throw profErr;
+  return profileRow;
+}
+
+/** Update an employee's profile & permissions in Supabase `profiles` table. */
+export async function updateEmployeeAccount(u) {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase
+    .from("profiles")
+    .update({
+      name: u.name,
+      email: u.email,
+      initials: u.initials,
+      permissions: u.permissions,
+    })
+    .eq("id", u.id);
+  if (error) throw error;
+}
+
+/** Delete an employee's profile row from Supabase `profiles` table. */
+export async function deleteEmployeeAccount(id) {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase
+    .from("profiles")
+    .delete()
+    .eq("id", id);
   if (error) throw error;
 }

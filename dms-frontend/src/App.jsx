@@ -3,14 +3,14 @@ import { createPortal } from "react-dom";
 import { Routes, Route, NavLink, Link, useNavigate, useLocation, useParams } from "react-router-dom";
 import {
   LayoutDashboard, Search, Wallet, Building2, FileText, Folder, Settings as SettingsIcon,
-  Upload, Plus, Menu, X, Download, Eye, EyeOff, Pencil, Move, Trash2, FolderPlus, ChevronRight,
+  Upload, Plus, Menu, X, Download, Eye, EyeOff, Pencil, Move, Trash2, FolderPlus, ChevronLeft, ChevronRight,
   File, FileSpreadsheet, Image, RefreshCw, Database, HardDrive, Tag, CheckCircle2, AlertCircle,
   Moon, Sun, MoreHorizontal, MoreVertical, ArrowLeft, Save, UploadCloud, LogOut, Lock, Mail, ScrollText,
   Link2, ExternalLink, Users, History, CalendarDays, ShieldCheck, Share2
 } from "lucide-react";
-import { all, put, remove, clearStore } from "./services/db";
+import { all, get, put, remove, clearStore, fetchRecentDocuments, fetchFolderDocuments, fetchDocumentsForSearch } from "./services/db";
 import { initialize, categoryDefs } from "./utils/seed";
-import { saveDocument, reprocessDocument, deleteDocument } from "./services/documentService";
+import { saveDocument, reprocessDocument, deleteDocument, loadDocumentBlob } from "./services/documentService";
 import { exportBackup, importBackup } from "./services/backup";
 import { checkAgreementExpiry } from "./services/agreementReminder";
 import { logAccess, getAccessLog, ACTIONS, ACTION_META } from "./services/auditService";
@@ -22,12 +22,21 @@ import {
   signOut as supabaseSignOut,
   sendPasswordResetLink,
   updatePassword,
+  listEmployeeProfiles,
+  createEmployeeAccount,
+  updateEmployeeAccount,
+  deleteEmployeeAccount,
 } from "./services/auth";
 import { supabase } from "./services/supabase";
-import {
-  CustomPdfViewer, ExcelSheetViewer, DocxPaperViewer,
-  ImageViewer, TextPaperViewer, PptxSlideViewer, MediaViewer, UnsupportedViewer
-} from "./components/DocumentViewer";
+const loadViewer = (name) => React.lazy(() => import("./components/DocumentViewer").then(m => ({ default: m[name] })));
+const CustomPdfViewer = loadViewer("CustomPdfViewer");
+const ExcelSheetViewer = loadViewer("ExcelSheetViewer");
+const DocxPaperViewer = loadViewer("DocxPaperViewer");
+const ImageViewer = loadViewer("ImageViewer");
+const TextPaperViewer = loadViewer("TextPaperViewer");
+const PptxSlideViewer = loadViewer("PptxSlideViewer");
+const MediaViewer = loadViewer("MediaViewer");
+const UnsupportedViewer = loadViewer("UnsupportedViewer");
 
 const AUTH_KEY  = "dms-auth";
 const USERS_KEY = "dms-users";
@@ -145,20 +154,28 @@ function getUsers() {
   try {
     const stored = JSON.parse(localStorage.getItem(USERS_KEY)||"[]");
     const storedMap = new Map(stored.map(u=>[u.id, u]));
-    const defaults = DEFAULT_USERS.map(u => storedMap.get(u.id) || u);
+    const defaults = DEFAULT_USERS
+      .map(u => storedMap.get(u.id) || u)
+      .filter(u => !u.deleted);
     const defaultIds = new Set(DEFAULT_USERS.map(u=>u.id));
-    const extra = stored.filter(u=>!defaultIds.includes(u.id));
+    const extra = stored.filter(u=>!defaultIds.has(u.id) && !u.deleted);
     return [...defaults, ...extra];
   } catch { return DEFAULT_USERS; }
 }
 
 function saveUsers(users) {
   const defaultMap = new Map(DEFAULT_USERS.map(u=>[u.id, u]));
+  const presentIds = new Set(users.map(u=>u.id));
   const toSave = users.filter(u => {
     const def = defaultMap.get(u.id);
     if (!def) return true;
     return JSON.stringify(u) !== JSON.stringify(def);
   });
+  for (const def of DEFAULT_USERS) {
+    if (!presentIds.has(def.id)) {
+      toSave.push({ id: def.id, deleted: true });
+    }
+  }
   localStorage.setItem(USERS_KEY, JSON.stringify(toSave));
 }
 
@@ -326,6 +343,32 @@ function ForgotPasswordPage() {
   );
 }
 
+function PasswordInput({value, onChange, placeholder, required, autoFocus, minLength}) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="pwd-input-wrap">
+      <input
+        type={show ? "text" : "password"}
+        value={value}
+        onChange={onChange}
+        placeholder={placeholder}
+        required={required}
+        autoFocus={autoFocus}
+        minLength={minLength}
+      />
+      <button
+        type="button"
+        className="pwd-toggle"
+        onClick={()=>setShow(v=>!v)}
+        aria-label={show ? "Hide password" : "Show password"}
+        title={show ? "Hide password" : "Show password"}
+      >
+        {show ? <EyeOff/> : <Eye/>}
+      </button>
+    </div>
+  );
+}
+
 function ResetPasswordPage({ onDone }) {
   const [password,setPassword]=useState("");
   const [confirm,setConfirm]=useState("");
@@ -364,12 +407,12 @@ function ResetPasswordPage({ onDone }) {
         <form className="login-form-inner" onSubmit={submit}>
           <label className="login-label">
             <Lock/> New Password
-            <input type="password" value={password} onChange={e=>setPassword(e.target.value)}
+            <PasswordInput value={password} onChange={e=>setPassword(e.target.value)}
               placeholder="At least 6 characters" required autoFocus />
           </label>
           <label className="login-label">
             <Lock/> Confirm Password
-            <input type="password" value={confirm} onChange={e=>setConfirm(e.target.value)}
+            <PasswordInput value={confirm} onChange={e=>setConfirm(e.target.value)}
               placeholder="Re-enter new password" required />
           </label>
           {error && <div className="login-error"><AlertCircle/>{error}</div>}
@@ -395,6 +438,22 @@ const nav = [
   {to:"/settings",   label:"Settings",       icon:SettingsIcon,    section:"settings"},
 ];
 
+function filterAccessibleDocs(docList, folders, perm) {
+  if (perm?.isAdmin) return docList;
+  const allowedSections = new Set(perm?.sections || []);
+  const sharedFolderIds = new Set();
+  folders.forEach(f => {
+    if (Array.isArray(f.sharedWith) && f.sharedWith.includes(perm?.userId)) {
+      getDescendantFolderIds(f.id, folders).forEach(id => sharedFolderIds.add(id));
+    }
+  });
+  return docList.filter(d =>
+    allowedSections.has(d.categoryId) ||
+    (Array.isArray(d.sharedWith) && d.sharedWith.includes(perm?.userId)) ||
+    sharedFolderIds.has(d.subfolderId || d.folderId)
+  );
+}
+
 function App() {
   const [currentUser, setCurrentUser] = useState(()=>{
     try { return JSON.parse(localStorage.getItem(AUTH_KEY)||"null"); } catch { return null; }
@@ -417,21 +476,7 @@ function App() {
   const location = useLocation();
   const authPage = location.pathname === "/forgot-password" || location.pathname === "/reset-password" || recoveryMode;
 
-  const accessibleDocs = useMemo(() => {
-    if (isAdmin) return docs;
-    const allowedSections = new Set(perm.sections || []);
-    const sharedFolderIds = new Set();
-    folders.forEach(f => {
-      if (Array.isArray(f.sharedWith) && f.sharedWith.includes(perm.userId)) {
-        getDescendantFolderIds(f.id, folders).forEach(id => sharedFolderIds.add(id));
-      }
-    });
-    return docs.filter(d =>
-      allowedSections.has(d.categoryId) ||
-      (Array.isArray(d.sharedWith) && d.sharedWith.includes(perm.userId)) ||
-      sharedFolderIds.has(d.subfolderId || d.folderId)
-    );
-  }, [docs, folders, isAdmin, perm.sections, perm.userId]);
+  const accessibleDocs = useMemo(() => filterAccessibleDocs(docs, folders, perm), [docs, folders, isAdmin, perm.sections, perm.userId]);
 
   useEffect(()=>{
     const handleContextMenu = e => {
@@ -458,25 +503,29 @@ function App() {
     return () => sub?.subscription?.unsubscribe();
   },[navigate]);
 
-  // Restore a Supabase Auth session (never auto-login during password recovery)
+  // Verify/restore Supabase Auth session (never keep a stale localStorage login without a Supabase session)
   useEffect(()=>{
-    if (currentUser || !isSupabaseConfigured || authPage) return;
+    if (!isSupabaseConfigured || authPage) return;
     let active = true;
     restoreSession().then(u => {
-      if (active && u) {
+      if (!active) return;
+      if (u) {
         localStorage.setItem(AUTH_KEY, JSON.stringify(u));
         setCurrentUser(u);
+      } else if (currentUser) {
+        localStorage.removeItem(AUTH_KEY);
+        setCurrentUser(null);
       }
     }).catch(()=>{});
     return ()=>{ active = false; };
-  },[currentUser, authPage]);
+  },[authPage]);
 
   const reminderChecked = React.useRef(false);
   const reload=()=>setRefresh(x=>x+1);
-  useEffect(()=>{ if(loggedIn) initialize().then(reload) },[loggedIn]);
+  useEffect(()=>{ if(loggedIn) initialize().then(changed => { if (changed) reload(); }) },[loggedIn]);
   useEffect(()=>{
     if(!loggedIn) return;
-    Promise.all([all("documents"),all("folders"),all("categories"),all("tags")])
+    Promise.all([fetchRecentDocuments(8),all("folders"),all("categories"),all("tags")])
       .then(([d,f,c,t])=>{
         setDocs(d);setFolders(f);setCats(c);setTags(t);
         // Only run reminder check once per session, and only when docs are loaded
@@ -630,9 +679,9 @@ function ChangePasswordModal({user, close, notify}) {
         <form className="modal-body" onSubmit={submit}>
           {error && <div className="login-error" style={{marginBottom:12}}><AlertCircle/>{error}</div>}
           <div style={{display:"flex",flexDirection:"column",gap:12}}>
-            <label>Current Password<input type="password" value={currentPwd} onChange={e=>setCurrentPwd(e.target.value)} required autoFocus placeholder="Enter current password"/></label>
-            <label>New Password<input type="password" value={newPwd} onChange={e=>setNewPwd(e.target.value)} required minLength={6} placeholder="At least 6 characters"/></label>
-            <label>Confirm New Password<input type="password" value={confirmPwd} onChange={e=>setConfirmPwd(e.target.value)} required placeholder="Re-enter new password"/></label>
+            <label>Current Password<PasswordInput value={currentPwd} onChange={e=>setCurrentPwd(e.target.value)} required autoFocus placeholder="Enter current password"/></label>
+            <label>New Password<PasswordInput value={newPwd} onChange={e=>setNewPwd(e.target.value)} required minLength={6} placeholder="At least 6 characters"/></label>
+            <label>Confirm New Password<PasswordInput value={confirmPwd} onChange={e=>setConfirmPwd(e.target.value)} required placeholder="Re-enter new password"/></label>
           </div>
           <div className="modal-actions">
             <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
@@ -789,16 +838,30 @@ function PageHeading({title,subtitle,children}) {return <div className="page-hea
 function CategoryPage({docs,folders,cats,onRefresh,notify,perm}) {
   const {categoryId}=useParams();
   const [q,setQ]=useState("");
+  const [remoteDocs,setRemoteDocs]=useState([]);
+  const [searching,setSearching]=useState(false);
   const dq=useDeferredValue(q);
   const cat=cats.find(c=>c.id===categoryId)||categoryDefs.find(c=>c.id===categoryId);
   const fs=folders.filter(f=>f.categoryId===categoryId&&(!f.parentFolderId||(Array.isArray(f.sharedWith)&&f.sharedWith.includes(perm.userId))));
-  const cd=useMemo(()=>{
-    const inCat=docs.filter(d=>d.categoryId===categoryId);
-    return searchDocuments(inCat, dq, folders);
-  },[docs,folders,categoryId,dq]);
-  
-  // Only show documents if there's a search query
   const showDocuments = q.trim().length > 0;
+
+  useEffect(()=>{
+    if(!showDocuments){ setRemoteDocs([]); setSearching(false); return; }
+    let cancelled=false;
+    setSearching(true);
+    const timer=setTimeout(()=>{
+      fetchDocumentsForSearch({ categoryId })
+        .then(list=>{ if(!cancelled) setRemoteDocs(filterAccessibleDocs(list, folders, perm)); })
+        .catch(()=>notify?.("Failed to search documents.","error"))
+        .finally(()=>{ if(!cancelled) setSearching(false); });
+    }, 350);
+    return ()=>{ cancelled=true; clearTimeout(timer); };
+  },[showDocuments, categoryId, docs, folders, perm.isAdmin, perm.userId]);
+
+  const cd=useMemo(()=>{
+    if(!showDocuments) return [];
+    return searchDocuments(remoteDocs, dq, folders);
+  },[remoteDocs,folders,dq,showDocuments]);
   
   return <><PageHeading title={cat?.name||"Category"} subtitle={cat?.description||"Manage organizational documents"}>
     {perm.canUpload&&categoryId==="agreement"&&<UploadButton categoryId={categoryId} asDocument onDone={onRefresh} notify={notify}/>}
@@ -807,7 +870,7 @@ function CategoryPage({docs,folders,cats,onRefresh,notify,perm}) {
   </PageHeading>
  <div className="section-search"><Search/><input placeholder={`Search ${cat?.name||"documents"}...`} value={q} onChange={e=>setQ(e.target.value)}/><NavLink to="/search" className="filter-link">Advanced search</NavLink></div>
  <FolderGrid folders={fs} allFolders={folders} docs={docs} onDone={onRefresh} notify={notify} perm={perm}/>
- {showDocuments && <section className="panel"><div className="panel-head"><div><h2>Documents</h2><p>{cd.length} document{cd.length!==1?"s":""} found</p></div></div>{cd.length?<DocumentTable docs={cd} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/>:<Empty title="No documents match your search" text="Try a different search term."/>}</section>}
+ {showDocuments && <section className="panel"><div className="panel-head"><div><h2>Documents</h2><p>{searching?"Searching…":`${cd.length} document${cd.length!==1?"s":""} found`}</p></div></div>{searching?<div className="empty"><RefreshCw className="spin"/><h3>Searching documents…</h3></div>:cd.length?<DocumentTable docs={cd} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/>:<Empty title="No documents match your search" text="Try a different search term."/>}</section>}
  </> }
 
 function getDescendantFolderIds(folderId, allFolders) {
@@ -1030,16 +1093,21 @@ function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
   const [menu,setMenu] = useState(null);
   const [renaming,setRenaming] = useState(null);
   const [sharing,setSharing] = useState(null);
+  const [deletingId,setDeletingId] = useState(null);
 
   const deleteFolderTree = async f => {
     const ok = await askConfirm({ title:"Delete Folder", message:`Delete folder "${f.name}" and all subfolders/documents inside it?`, confirmText:"Delete", danger:true });
     if(!ok) return;
-    const ids = getDescendantFolderIds(f.id, folderList);
-    const toDeleteDocs = docs.filter(d => ids.has(d.subfolderId || d.folderId));
-    for(const d of toDeleteDocs) await deleteDocument(d.id);
-    for(const fid of ids) await remove("folders", fid);
-    onDone();
-    notify("Folder deleted.");
+    setDeletingId(f.id);
+    try {
+      const ids = getDescendantFolderIds(f.id, folderList);
+      const toDeleteDocs = docs.filter(d => ids.has(d.subfolderId || d.folderId));
+      for(const d of toDeleteDocs) await deleteDocument(d.id);
+      for(const fid of ids) await remove("folders", fid);
+      await new Promise(r => setTimeout(r, 260));
+      onDone();
+      notify("Folder deleted.");
+    } finally { setDeletingId(null); }
   };
 
   if(!folders.length) return null;
@@ -1053,8 +1121,9 @@ function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
   return <>
     <div className="folder-grid">{folders.map(f=>{
       const count=countFolderDocs(f.id,folderList,docs);
+      const isDel = deletingId === f.id;
       return <NavLink
-        className="folder-card"
+        className={"folder-card"+(isDel?" card-deleting":"")}
         to={"/folder/"+f.id}
         key={f.id}
         data-context-item="folder"
@@ -1066,9 +1135,9 @@ function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
           title="Folder options"
           data-context-item="folder"
           onClick={e=>{e.preventDefault();e.stopPropagation();const r=e.currentTarget.getBoundingClientRect();setMenu({folder:f,x:r.left,y:r.bottom+4})}}
-        ><MoreVertical/></button>
+        >{isDel ? <RefreshCw className="spin"/> : <MoreVertical/>}</button>
         <div className="folder-art"><Folder/></div>
-        <div><b>{f.name}</b><span>{count} document{count===1?"":"s"}</span></div>
+        <div><b>{f.name}</b><span>{isDel ? "Deleting…" : `${count} document${count===1?"":"s"}`}</span></div>
         <ChevronRight/>
       </NavLink>;
     })}</div>
@@ -1081,9 +1150,20 @@ function FolderGrid({folders,allFolders,docs,onDone,notify,perm={}}) {
 function FolderPage({docs,folders,cats,onRefresh,notify,perm}) {
   const {folderId}=useParams();
   const [q,setQ]=useState("");
+  const [folderDocs,setFolderDocs]=useState([]);
+  const [loading,setLoading]=useState(true);
   const dq=useDeferredValue(q);
   const folder=folders.find(f=>f.id===folderId);
   const subs=folders.filter(f=>f.parentFolderId===folderId);
+  useEffect(()=>{
+    let cancelled=false;
+    setLoading(true);
+    fetchFolderDocuments(folderId)
+      .then(list=>{ if(!cancelled) setFolderDocs(filterAccessibleDocs(list, folders, perm)); })
+      .catch(()=>notify?.("Failed to load folder documents.","error"))
+      .finally(()=>{ if(!cancelled) setLoading(false); });
+    return ()=>{ cancelled=true; };
+  },[folderId, docs, folders, perm.isAdmin, perm.userId]);
   const folderTrail=useMemo(()=>{
     if(!folder) return [];
     const trail=[], seen=new Set();
@@ -1096,9 +1176,9 @@ function FolderPage({docs,folders,cats,onRefresh,notify,perm}) {
     return trail;
   },[folder,folders]);
   const cd=useMemo(()=>{
-    const inFolder=docs.filter(d=>(d.subfolderId||d.folderId)===folderId);
+    const inFolder=folderDocs.filter(d=>(d.subfolderId||d.folderId)===folderId);
     return searchDocuments(inFolder, dq, folders);
-  },[docs,folders,folderId,dq]);
+  },[folderDocs,folders,folderId,dq]);
   if(!folder)return <Empty title="Folder not found" text="This folder does not exist."/>;
   return <><PageHeading title={folder.name} subtitle={folder.description||"Folder contents"}>
     {perm.canUpload&&folder.categoryId==="agreement"&&<UploadButton categoryId={folder.categoryId} folderId={folderId} asDocument onDone={onRefresh} notify={notify}/>}
@@ -1108,26 +1188,86 @@ function FolderPage({docs,folders,cats,onRefresh,notify,perm}) {
  <div className="breadcrumbs"><NavLink to={"/category/"+folder.categoryId}>Home</NavLink>{folderTrail.map((f,i)=><React.Fragment key={f.id}><ChevronRight/>{i<folderTrail.length-1?<NavLink to={"/folder/"+f.id}>{f.name}</NavLink>:<span>{f.name}</span>}</React.Fragment>)}</div>
  {subs.length>0&&<><h2 className="section-title">Subfolders</h2><FolderGrid folders={subs} allFolders={folders} docs={docs} onDone={onRefresh} notify={notify} perm={perm}/></>}
  <div className="section-search"><Search/><input placeholder={`Search ${folder.name}...`} value={q} onChange={e=>setQ(e.target.value)}/><NavLink to="/search" className="filter-link">Advanced search</NavLink></div>
- <section className="panel"><div className="panel-head"><div><h2>Documents</h2><p>{cd.length} document{cd.length!==1?"s":""}</p></div></div>{cd.length?<DocumentTable docs={cd} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/>:<Empty title={q?"No documents match your search.":"Folder is empty"} text={q?"Try a different search term.":"Upload a document to this folder."} action={!q&&perm.canUpload&&<>{folder.categoryId==="agreement"&&<UploadButton compact asDocument categoryId={folder.categoryId} folderId={folderId} onDone={onRefresh} notify={notify}/>}<UploadButton compact categoryId={folder.categoryId} folderId={folderId} onDone={onRefresh} notify={notify}/></>}/>}</section></> }
+ <section className="panel"><div className="panel-head"><div><h2>Documents</h2><p>{loading?"Loading…":`${cd.length} document${cd.length!==1?"s":""}`}</p></div></div>{loading?<div className="empty"><RefreshCw className="spin"/><h3>Loading documents…</h3></div>:cd.length?<DocumentTable docs={cd} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/>:<Empty title={q?"No documents match your search.":"Folder is empty"} text={q?"Try a different search term.":"Upload a document to this folder."} action={!q&&perm.canUpload&&<>{folder.categoryId==="agreement"&&<UploadButton compact asDocument categoryId={folder.categoryId} folderId={folderId} onDone={onRefresh} notify={notify}/>}<UploadButton compact categoryId={folder.categoryId} folderId={folderId} onDone={onRefresh} notify={notify}/></>}/>}</section></> }
 
-function SearchPage({docs,folders,cats,onRefresh,notify,perm}) {const [q,setQ]=useState(""),[category,setCategory]=useState(""),[type,setType]=useState(""),[status,setStatus]=useState(""); const dq=useDeferredValue(q); const results=useMemo(()=>{const x=dq.trim(); const filtered=docs.filter(d=>(!category||d.categoryId===category)&&(!type||d.fileType?.toLowerCase().includes(type.toLowerCase()))&&(!status||d.processingStatus===status)); if(!x&&!category&&!type&&!status) return [...filtered].sort((a,b)=>(b.uploadedAt||"").localeCompare(a.uploadedAt||"")).slice(0,2); return searchDocuments(filtered, x, folders)},[docs,folders,dq,category,type,status]); return <><PageHeading title="Global Search" subtitle="Search filename, extracted text, tags and metadata across every category">{perm.canUpload&&<UploadButton onDone={onRefresh} notify={notify}/>}</PageHeading>
+function SearchPage({docs,folders,cats,onRefresh,notify,perm}) {
+  const [q,setQ]=useState(""),[category,setCategory]=useState(""),[type,setType]=useState(""),[status,setStatus]=useState("");
+  const [remoteDocs,setRemoteDocs]=useState([]);
+  const [searching,setSearching]=useState(false);
+  const dq=useDeferredValue(q);
+  const hasQuery=Boolean(q.trim()||category||type||status);
+
+  useEffect(()=>{
+    if(!hasQuery){ setRemoteDocs([]); setSearching(false); return; }
+    let cancelled=false;
+    setSearching(true);
+    const timer=setTimeout(()=>{
+      fetchDocumentsForSearch({ categoryId: category })
+        .then(list=>{ if(!cancelled) setRemoteDocs(filterAccessibleDocs(list, folders, perm)); })
+        .catch(()=>notify?.("Failed to search documents.","error"))
+        .finally(()=>{ if(!cancelled) setSearching(false); });
+    }, 350);
+    return ()=>{ cancelled=true; clearTimeout(timer); };
+  },[hasQuery, category, q, type, status, docs, folders, perm.isAdmin, perm.userId]);
+
+  const results=useMemo(()=>{
+    const x=dq.trim();
+    if(!x&&!category&&!type&&!status) return [...docs].sort((a,b)=>(b.uploadedAt||"").localeCompare(a.uploadedAt||"")).slice(0,2);
+    const filtered=remoteDocs.filter(d=>(!category||d.categoryId===category)&&(!type||d.fileType?.toLowerCase().includes(type.toLowerCase()))&&(!status||d.processingStatus===status));
+    return searchDocuments(filtered, x, folders);
+  },[docs,remoteDocs,folders,dq,category,type,status]);
+
+  return <><PageHeading title="Global Search" subtitle="Search filename, extracted text, tags and metadata across every category">{perm.canUpload&&<UploadButton onDone={onRefresh} notify={notify}/>}</PageHeading>
  <div className="search-hero"><Search/><input autoFocus value={q} onChange={e=>setQ(e.target.value)} placeholder="Search documents, text, tags, circular numbers..." /></div>
- <div className="filters"><select value={category} onChange={e=>setCategory(e.target.value)}><option value="">All Categories</option>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select><select value={type} onChange={e=>setType(e.target.value)}><option value="">All File Types</option>{["pdf","docx","xlsx","xls","pptx","ppt","csv","txt","jpg","jpeg","png","link"].map(x=><option key={x}>{x}</option>)}</select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">All Statuses</option><option>Completed ✓</option><option>Linked</option><option>Text Extraction Failed</option></select><span className="result-count">{results.length} result{results.length!==1?"s":""}</span></div>
- <section className="panel"><DocumentTable docs={results} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/></section></> }
+ <div className="filters"><select value={category} onChange={e=>setCategory(e.target.value)}><option value="">All Categories</option>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select><select value={type} onChange={e=>setType(e.target.value)}><option value="">All File Types</option>{["pdf","docx","xlsx","xls","pptx","ppt","csv","txt","jpg","jpeg","png","link"].map(x=><option key={x}>{x}</option>)}</select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">All Statuses</option><option>Completed ✓</option><option>Linked</option><option>Text Extraction Failed</option></select><span className="result-count">{searching?"Searching…":`${results.length} result${results.length!==1?"s":""}`}</span></div>
+ <section className="panel">{searching?<div className="empty"><RefreshCw className="spin"/><h3>Searching documents…</h3></div>:<DocumentTable docs={results} folders={folders} cats={cats} query={q} onRefresh={onRefresh} notify={notify} perm={perm}/>}</section></> }
+
+function getPageNumbers(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages = [1];
+  if (current > 3) pages.push("...");
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  for (let i = start; i <= end; i++) pages.push(i);
+  if (current < total - 2) pages.push("...");
+  pages.push(total);
+  return pages;
+}
 
 function DocumentTable({docs,folders,cats,query="",onRefresh,notify,perm={}}) {
   const folderName=id=>folders.find(f=>f.id===id)?.name||"—";
   const [menu,setMenu]=useState(null);
   const [renaming,setRenaming]=useState(null);
   const [sharing,setSharing]=useState(null);
+  const [deletingId,setDeletingId]=useState(null);
+  const [page,setPage]=useState(1);
+  const [pageSize,setPageSize]=useState(10);
+
+  const sortedDocs = useMemo(() => {
+    if ((query || "").trim()) return docs;
+    return [...docs].sort((a, b) => (b.uploadedAt || "").localeCompare(a.uploadedAt || ""));
+  }, [docs, query]);
+
+  const totalPages = Math.max(1, Math.ceil(sortedDocs.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  useEffect(() => { setPage(1); }, [query, pageSize, docs.length]);
+
+  const pagedDocs = useMemo(
+    () => sortedDocs.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [sortedDocs, safePage, pageSize]
+  );
 
   const deleteDoc = async d => {
     const ok = await askConfirm({ title:"Delete Document", message:`Are you sure you want to delete "${d.documentName||d.originalFilename||"this document"}"?`, confirmText:"Delete", danger:true });
     if(!ok) return;
-    await logAccess(ACTIONS.DELETE, d);
-    await deleteDocument(d.id);
-    onRefresh();
-    notify("Document deleted.");
+    setDeletingId(d.id);
+    try {
+      await logAccess(ACTIONS.DELETE, d);
+      await deleteDocument(d.id);
+      await new Promise(r => setTimeout(r, 260));
+      onRefresh();
+      notify("Document deleted.");
+    } finally { setDeletingId(null); }
   };
 
   const menuEff = menu ? getEffectiveItemPerms(menu.doc, perm, folders, false) : null;
@@ -1137,7 +1277,11 @@ function DocumentTable({docs,folders,cats,query="",onRefresh,notify,perm={}}) {
     ...(perm.isAdmin ? [{label:"Delete", icon:<Trash2/>, danger:true, onClick:()=>deleteDoc(menu.doc)}] : [])
   ] : [];
 
-  return <div className="table-wrap"><table><thead><tr><th>Document</th><th>Category</th><th>Folder</th><th>Document Date</th><th>Type</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>{docs.map(d=>{const dp=getEffectiveItemPerms(d,perm,folders,false);return <tr key={d.id} data-context-item="doc" onContextMenu={e=>{e.preventDefault();e.stopPropagation();setMenu({doc:d,x:e.clientX,y:e.clientY})}}><td><div className="doc-name"><span className="file-icon">{iconFor(d)}</span><div><NavLink to={"/document/"+d.id}>{highlight(d.documentName||d.originalFilename||d.linkUrl,query)}</NavLink><small>{d.isLink?(d.linkType==="drive"?"Drive Link":"External Link"):fmtSize(d.fileSize)} • Added {fmtDate(d.uploadedAt)}</small></div></div></td><td>{cats.find(c=>c.id===d.categoryId)?.name||d.categoryId}</td><td>{folderName(d.subfolderId||d.folderId)}</td><td>{fmtDate(d.documentDate)}</td><td><span className="type">{extOf(d)}</span></td><td><div className="tag-row">{(d.tags||[]).slice(0,3).map(t=><span className="tag" key={t}><Tag/>{t}</span>)}</div></td><td><span className={"status "+(d.processingStatus==="Completed ✓"||d.processingStatus==="Linked"?"done":"warn")}>{d.processingStatus}</span></td><td><div className="row-actions">{dp.canView&&<NavLink title="View" to={"/document/"+d.id}><Eye/></NavLink>}{d.isLink?dp.canView&&<button title="Open Link" onClick={()=>openLink(d)}><ExternalLink/></button>:dp.canDownload&&<button title="Download" onClick={()=>downloadDoc(d)}><Download/></button>}<button type="button" title="Options" data-context-item="doc" onClick={e=>{e.stopPropagation();const r=e.currentTarget.getBoundingClientRect();setMenu({doc:d,x:r.right-160,y:r.bottom+4})}}><MoreVertical/></button></div></td></tr>})}</tbody></table>{!docs.length&&<Empty title="No documents found" text="No documents match your current search or filters."/>}<ContextMenu menu={menu} close={()=>setMenu(null)} items={menuItems}/>{renaming&&<RenameModal title="Rename Document" initialValue={renaming.documentName||renaming.originalFilename} close={()=>setRenaming(null)} onSave={async name=>{await put("documents",{...renaming,documentName:name,updatedAt:new Date().toISOString()});onRefresh();notify("Document renamed.")}}/>}{sharing&&<ShareModal item={sharing} itemType="document" folders={folders} perm={perm} close={()=>setSharing(null)} onDone={onRefresh} notify={notify}/>}</div>
+  const startIdx = sortedDocs.length ? (safePage - 1) * pageSize + 1 : 0;
+  const endIdx = Math.min(sortedDocs.length, safePage * pageSize);
+  const showPagination = sortedDocs.length > 10 || totalPages > 1;
+
+  return <div className="table-wrap"><table><thead><tr><th>Document</th><th>Category</th><th>Folder</th><th>Document Date</th><th>Type</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>{pagedDocs.map(d=>{const dp=getEffectiveItemPerms(d,perm,folders,false);const isDel=deletingId===d.id;return <tr key={d.id} className={isDel?"row-deleting":""} data-context-item="doc" onContextMenu={e=>{e.preventDefault();e.stopPropagation();setMenu({doc:d,x:e.clientX,y:e.clientY})}}><td><div className="doc-name"><span className="file-icon">{iconFor(d)}</span><div><NavLink to={"/document/"+d.id}>{highlight(d.documentName||d.originalFilename||d.linkUrl,query)}</NavLink><small>{isDel?"Deleting…":(d.isLink?(d.linkType==="drive"?"Drive Link":"External Link"):fmtSize(d.fileSize))+" • Added "+fmtDate(d.uploadedAt)}</small></div></div></td><td>{cats.find(c=>c.id===d.categoryId)?.name||d.categoryId}</td><td>{folderName(d.subfolderId||d.folderId)}</td><td>{fmtDate(d.documentDate)}</td><td><span className="type">{extOf(d)}</span></td><td><div className="tag-row">{(d.tags||[]).slice(0,3).map(t=><span className="tag" key={t}><Tag/>{t}</span>)}</div></td><td><span className={"status "+(isDel?"warn":(d.processingStatus==="Completed ✓"||d.processingStatus==="Linked"?"done":"warn"))}>{isDel?"Deleting…":d.processingStatus}</span></td><td><div className="row-actions">{isDel?<span className="row-del-spin"><RefreshCw className="spin"/></span>:<>{dp.canView&&<NavLink title="View" to={"/document/"+d.id}><Eye/></NavLink>}{d.isLink?dp.canView&&<button title="Open Link" onClick={()=>openLink(d)}><ExternalLink/></button>:dp.canDownload&&<button title="Download" onClick={()=>downloadDoc(d,notify)}><Download/></button>}<button type="button" title="Options" data-context-item="doc" onClick={e=>{e.stopPropagation();const r=e.currentTarget.getBoundingClientRect();setMenu({doc:d,x:r.right-160,y:r.bottom+4})}}><MoreVertical/></button></>}</div></td></tr>})}</tbody></table>{!sortedDocs.length&&<Empty title="No documents found" text="No documents match your current search or filters."/>}{showPagination&&<div className="pagination-bar"><div className="pagination-info"><span>Showing <b>{startIdx}–{endIdx}</b> of <b>{sortedDocs.length}</b></span><label className="page-size-wrap">Show<select className="page-size-select" value={pageSize} onChange={e=>setPageSize(Number(e.target.value))}>{[10,20,50,100].map(n=><option key={n} value={n}>{n}</option>)}</select></label></div><div className="pagination-controls"><button type="button" className="page-btn" disabled={safePage<=1} onClick={()=>setPage(p=>Math.max(1,p-1))}><ChevronLeft/> Previous</button>{getPageNumbers(safePage,totalPages).map((p,i)=>p==="..."?<span className="page-ellipsis" key={"e"+i}>…</span>:<button type="button" key={p} className={"page-btn "+(p===safePage?"active":"")} onClick={()=>setPage(p)}>{p}</button>)}<button type="button" className="page-btn" disabled={safePage>=totalPages} onClick={()=>setPage(p=>Math.min(totalPages,p+1))}>Next <ChevronRight/></button></div></div>}<ContextMenu menu={menu} close={()=>setMenu(null)} items={menuItems}/>{renaming&&<RenameModal title="Rename Document" initialValue={renaming.documentName||renaming.originalFilename} close={()=>setRenaming(null)} onSave={async name=>{await put("documents",{...renaming,documentName:name,updatedAt:new Date().toISOString()});onRefresh();notify("Document renamed.")}}/>}{sharing&&<ShareModal item={sharing} itemType="document" folders={folders} perm={perm} close={()=>setSharing(null)} onDone={onRefresh} notify={notify}/>}</div>
 }
 
 function highlight(text,q){
@@ -1163,28 +1307,67 @@ function extOf(d){
   if(d?.isLink) return (d.linkType||"link").toUpperCase();
   return (d?.originalFilename?.split(".").pop()||"file").toUpperCase();
 }
-async function downloadDoc(d){
+async function downloadDoc(d, notify){
   const label = d?.documentName || d?.originalFilename || "this file";
   if(!(await askConfirm({ title:"Download Document", message:`Download "${label}"?`, confirmText:"Download" }))) return;
-  // Record who downloaded this document before handing it to the browser.
-  logAccess(d?.isLink?ACTIONS.OPEN:ACTIONS.DOWNLOAD, d);
-  if(d?.isLink){ window.open(d.linkUrl,"_blank","noopener,noreferrer"); return; }
-  const a=document.createElement("a");a.href=URL.createObjectURL(d.fileBlob);a.download=d.originalFilename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  if(d?.isLink){
+    logAccess(ACTIONS.OPEN, d);
+    window.open(d.linkUrl,"_blank","noopener,noreferrer");
+    return;
+  }
+  try {
+    const blob = await loadDocumentBlob(d);
+    if(!blob){
+      notify?.("File binary is not available for download. Please re-upload this file.","error");
+      return;
+    }
+    logAccess(ACTIONS.DOWNLOAD, d);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = d.originalFilename || label;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    notify?.(err?.message || "Could not download this file.","error");
+  }
 }
 function openLink(d){
   if(d?.linkUrl){ logAccess(ACTIONS.OPEN, d); window.open(d.linkUrl,"_blank","noopener,noreferrer"); }
 }
 
-function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=useParams(); const d=docs.find(x=>x.id===id); const [editing,setEditing]=useState(false); const [preview,setPreview]=useState(false); const [sharing,setSharing]=useState(false); const [busy,setBusy]=useState(false); const targetFolderId=d?.subfolderId||d?.folderId; const folder=folders.find(f=>f.id===targetFolderId); const folderTrail=useMemo(()=>{if(!targetFolderId)return[];const trail=[],seen=new Set();let curr=folders.find(f=>f.id===targetFolderId);while(curr&&!seen.has(curr.id)){seen.add(curr.id);trail.unshift(curr);curr=curr.parentFolderId?folders.find(f=>f.id===curr.parentFolderId):null;}return trail;},[targetFolderId,folders]); if(!d)return <Empty title="Document not found" text="The document may have been deleted."/>; const ext=d.isLink?(d.linkType||"link"):d.originalFilename.split(".").pop().toLowerCase(); const dp=getEffectiveItemPerms(d,perm,folders,false); const hasCatAccess=perm.isAdmin||(perm.sections||[]).includes(d.categoryId);
+function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {
+  const {id}=useParams();
+  const cached=docs.find(x=>x.id===id);
+  const [fetchedDoc,setFetchedDoc]=useState(null);
+  const [loadingDoc,setLoadingDoc]=useState(!cached);
+  useEffect(()=>{
+    if(cached){ setFetchedDoc(cached); setLoadingDoc(false); return; }
+    let cancelled=false;
+    setLoadingDoc(true);
+    get("documents", id)
+      .then(row=>{
+        if(cancelled) return;
+        const allowed=row ? filterAccessibleDocs([row], folders, perm) : [];
+        setFetchedDoc(allowed[0] || null);
+      })
+      .catch(()=>{ if(!cancelled) setFetchedDoc(null); })
+      .finally(()=>{ if(!cancelled) setLoadingDoc(false); });
+    return ()=>{ cancelled=true; };
+  },[id, cached, folders, perm.isAdmin, perm.userId]);
+  const d=cached||fetchedDoc;
+  const [editing,setEditing]=useState(false); const [preview,setPreview]=useState(false); const [sharing,setSharing]=useState(false); const [busy,setBusy]=useState(false); const [deleting,setDeleting]=useState(false); const targetFolderId=d?.subfolderId||d?.folderId; const folder=folders.find(f=>f.id===targetFolderId); const folderTrail=useMemo(()=>{if(!targetFolderId)return[];const trail=[],seen=new Set();let curr=folders.find(f=>f.id===targetFolderId);while(curr&&!seen.has(curr.id)){seen.add(curr.id);trail.unshift(curr);curr=curr.parentFolderId?folders.find(f=>f.id===curr.parentFolderId):null;}return trail;},[targetFolderId,folders]); if(loadingDoc) return <div className="empty"><RefreshCw className="spin"/><h3>Loading document…</h3></div>; if(!d)return <Empty title="Document not found" text="The document may have been deleted."/>; const ext=d.isLink?(d.linkType||"link"):d.originalFilename.split(".").pop().toLowerCase(); const dp=getEffectiveItemPerms(d,perm,folders,false); const hasCatAccess=perm.isAdmin||(perm.sections||[]).includes(d.categoryId);
  const saveMeta=async e=>{e.preventDefault(); const fd=new FormData(e.currentTarget); if(!(await askConfirm({ title:"Save Changes", message:`Save changes to "${fd.get("name")||d.documentName}"?`, confirmText:"Save Changes" }))) return; Object.assign(d,{documentName:fd.get("name"),documentDate:fd.get("date"),tags:fd.get("tags").split(",").map(x=>x.trim()).filter(Boolean),updatedAt:new Date().toISOString()}); if(d.isLink&&fd.get("linkUrl"))d.linkUrl=fd.get("linkUrl"); if(d.categoryId==="agreement")Object.assign(d,{applicationStartDate:fd.get("appStart"),applicationEndDate:fd.get("appEnd"),agreementType:fd.get("agreementType"),partyToAgreement:fd.get("agreementParty")}); await put("documents",d); setEditing(false); onRefresh(); notify("Document information updated.");};
- const removeIt=async()=>{if(await askConfirm({ title:"Delete Document", message:"Are you sure you want to delete this document?", confirmText:"Delete", danger:true })){await logAccess(ACTIONS.DELETE, d);await deleteDocument(d.id);onRefresh();notify("Document deleted.");}}
+ const removeIt=async()=>{if(await askConfirm({ title:"Delete Document", message:"Are you sure you want to delete this document?", confirmText:"Delete", danger:true })){setDeleting(true);try{await logAccess(ACTIONS.DELETE, d);await deleteDocument(d.id);await new Promise(r=>setTimeout(r,260));onRefresh();notify("Document deleted.");}finally{setDeleting(false);}}}
  const reprocess=async()=>{if(d.isLink){notify("Links cannot be reprocessed.","error");return;} setBusy(true); await reprocessDocument(d,s=>{}); setBusy(false); onRefresh(); notify(d.processingStatus==="Completed ✓"?"Text extraction completed.":"Text extraction failed.","success");};
  return <><div className="breadcrumbs"><NavLink to={hasCatAccess?("/category/"+d.categoryId):"/shared"}>{hasCatAccess?"Workspace":"Shared Folders"}</NavLink>{folderTrail.map(f=><React.Fragment key={f.id}><ChevronRight/><NavLink to={"/folder/"+f.id}>{f.name}</NavLink></React.Fragment>)}<ChevronRight/><span>{d.documentName}</span></div>
- <div className="detail-layout"><section className="panel detail"><div className="detail-top"><div className="large-file-icon">{iconFor(d)}</div><div><span className="type">{ext.toUpperCase()}</span><h1>{d.documentName}</h1><p>{d.isLink?(d.linkUrl||"External link"):(d.originalFilename)}</p></div><div className="detail-actions">
- {d.isLink?(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canView&&<button className="secondary" onClick={()=>openLink(d)}><ExternalLink/> Open Link</button>}</>):(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canDownload&&<button className="secondary" onClick={()=>downloadDoc(d)}><Download/> Download</button>}</>)}
+ <div className="detail-layout"><section className={"panel detail"+(deleting?" card-deleting":"")}><div className="detail-top"><div className="large-file-icon">{iconFor(d)}</div><div><span className="type">{ext.toUpperCase()}</span><h1>{d.documentName}</h1><p>{d.isLink?(d.linkUrl||"External link"):(d.originalFilename)}</p></div><div className="detail-actions">
+ {d.isLink?(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canView&&<button className="secondary" onClick={()=>openLink(d)}><ExternalLink/> Open Link</button>}</>):(<>{dp.canView&&<button className="secondary" onClick={()=>setPreview(true)}><Eye/> Preview</button>}{dp.canDownload&&<button className="secondary" onClick={()=>downloadDoc(d,notify)}><Download/> Download</button>}</>)}
  {dp.canEdit&&<button className="secondary" onClick={()=>setEditing(!editing)}><Pencil/> Edit</button>}
  {dp.canShare&&<button className="secondary" onClick={()=>setSharing(true)}><Share2/> Share</button>}
- {dp.canDelete&&<button className="danger ghost" onClick={removeIt}><Trash2/></button>}
+ {dp.canDelete&&<button className="danger ghost" disabled={deleting} onClick={removeIt}>{deleting?<RefreshCw className="spin"/>:<Trash2/>}</button>}
  </div></div>
  {dp.canEdit&&editing?<form className="edit-form" onSubmit={saveMeta}><label>Document Name<input name="name" defaultValue={d.documentName} required/></label><label>Document Date<input type="date" name="date" defaultValue={d.documentDate} required/></label><label>Tags<input name="tags" defaultValue={(d.tags||[]).join(", ")}/></label>{d.isLink&&<label style={{gridColumn:"1/-1"}}>Link URL<input name="linkUrl" defaultValue={d.linkUrl} required/></label>}{d.categoryId==="agreement"&&<><label>Application Start Date<input type="date" name="appStart" defaultValue={d.applicationStartDate} required/></label><label>Application End Date<input type="date" name="appEnd" defaultValue={d.applicationEndDate} required/></label><label>Type of Agreement<input name="agreementType" defaultValue={d.agreementType} required/></label><label>Party to the Agreement<input name="agreementParty" defaultValue={d.partyToAgreement} required/></label></>}<button className="primary"><Save/> Save Changes</button></form>:<div className="metadata-grid">{[["Document Date",fmtDate(d.documentDate)],["Category",cats.find(c=>c.id===d.categoryId)?.name],["Folder",folder?.name],["Subfolder",folders.find(f=>f.id===d.subfolderId)?.name||"—"],["File Type",ext.toUpperCase()],["File Size",d.isLink?"—":fmtSize(d.fileSize)],["Uploaded",fmtDate(d.uploadedAt)],["Status",d.processingStatus]].map(([a,b])=><div key={a}><small>{a}</small><b>{b||"—"}</b></div>)}{d.categoryId==="agreement"&&<><div><small>Agreement Type</small><b>{d.agreementType||"—"}</b></div><div><small>Party to Agreement</small><b>{d.partyToAgreement||"—"}</b></div><div><small>Application Start Date</small><b>{fmtDate(d.applicationStartDate)}</b></div><div><small>Application End Date</small><b>{fmtDate(d.applicationEndDate)}</b></div></>}{d.isLink&&<><div><small>Link Type</small><b>{(d.linkType||"link").toUpperCase()}</b></div><div style={{gridColumn:"1/-1"}}><small>Link URL</small><b style={{wordBreak:"break-all"}}>{d.linkUrl}</b></div></>}</div>}
  <div className="tag-section"><b>Tags</b><div className="tag-row">{(d.tags||[]).map(t=><span className="tag" key={t}><Tag/>{t}</span>)}{!(d.tags||[]).length&&<span className="muted">No tags</span>}</div></div>
@@ -1193,13 +1376,26 @@ function DocumentPage({docs,folders,cats,onRefresh,notify,perm={}}) {const {id}=
 
 function PreviewModal({d,ext,close}) {
   const [url, setUrl] = useState("");
+  const [blob, setBlob] = useState(d.fileBlob || null);
+  const [blobErr, setBlobErr] = useState("");
 
   useEffect(() => {
-    if (!d.fileBlob) { setUrl(d.linkUrl || ""); return; }
-    const objectUrl = URL.createObjectURL(d.fileBlob);
+    let active = true;
+    setBlobErr("");
+    if (d.fileBlob) { setBlob(d.fileBlob); return; }
+    if (d.isLink || !d.storagePath) { setBlob(null); return; }
+    loadDocumentBlob(d)
+      .then(b => { if (active) setBlob(b); })
+      .catch(err => { if (active) setBlobErr(err?.message || "Could not load file."); });
+    return () => { active = false; };
+  }, [d]);
+
+  useEffect(() => {
+    if (!blob) { setUrl(d.linkUrl || ""); return; }
+    const objectUrl = URL.createObjectURL(blob);
     setUrl(objectUrl);
     return () => URL.revokeObjectURL(objectUrl);
-  }, [d.fileBlob, d.linkUrl]);
+  }, [blob, d.linkUrl]);
 
   const isImg = ["jpg","jpeg","png","gif","webp","bmp","svg","ico","avif"].includes(ext);
   const isSheet = ["xls","xlsx","xlsm","xlsb","ods","csv","tsv"].includes(ext);
@@ -1219,31 +1415,35 @@ function PreviewModal({d,ext,close}) {
           <button type="button" className="icon-btn" onClick={close}><X/></button>
         </div>
         <div className="preview-body">
+          <React.Suspense fallback={<div className="preview-loading"><div className="loading-spinner"/><p>Loading viewer…</p></div>}>
           {d.isLink ? (
             d.linkType==="image"
               ? <ImageViewer url={d.linkUrl} title={d.documentName}/>
               : <UnsupportedViewer d={d}/>
-          ) : !d.fileBlob ? (
+          ) : blobErr ? (
+            <div className="preview-fallback"><AlertCircle/><h3>Could not load file</h3><p>{blobErr}</p></div>
+          ) : !blob ? (
             <div className="preview-loading"><div className="loading-spinner"/><p>Loading preview…</p></div>
           ) : ext === "pdf" ? (
-            <CustomPdfViewer fileBlob={d.fileBlob}/>
+            <CustomPdfViewer fileBlob={blob}/>
           ) : isImg ? (
             url ? <ImageViewer url={url} title={d.documentName || d.originalFilename}/> : <div className="preview-loading"><div className="loading-spinner"/></div>
           ) : ext === "docx" ? (
-            <DocxPaperViewer fileBlob={d.fileBlob} fallbackText={d.extractedText}/>
+            <DocxPaperViewer fileBlob={blob} fallbackText={d.extractedText}/>
           ) : isSheet ? (
-            <ExcelSheetViewer fileBlob={d.fileBlob}/>
+            <ExcelSheetViewer fileBlob={blob}/>
           ) : isPpt ? (
-            <PptxSlideViewer fileBlob={d.fileBlob} fallbackText={d.extractedText}/>
+            <PptxSlideViewer fileBlob={blob} fallbackText={d.extractedText}/>
           ) : isVideo ? (
             url ? <MediaViewer url={url} kind="video" title={d.documentName || d.originalFilename}/> : <div className="preview-loading"><div className="loading-spinner"/></div>
           ) : isAudio ? (
             url ? <MediaViewer url={url} kind="audio" title={d.documentName || d.originalFilename}/> : <div className="preview-loading"><div className="loading-spinner"/></div>
           ) : isText ? (
-            <TextPaperViewer text={d.extractedText} fileBlob={d.fileBlob}/>
+            <TextPaperViewer text={d.extractedText} fileBlob={blob}/>
           ) : (
             <UnsupportedViewer d={d}/>
           )}
+          </React.Suspense>
         </div>
       </div>
     </div>,
@@ -1417,29 +1617,210 @@ function AgreementUploadModal({categoryId,folderId,close,onDone,notify}) {
   );
 }
 
-/* ── Generic upload modal (all other sections) ───────────── */
-function UploadModal({categoryId,folderId,documentOnly=false,close,onDone,notify}) {const [file,setFile]=useState(null),[cats,setCats]=useState([]),[folders,setFolders]=useState([]),[sub,setSub]=useState(""),[tags,setTags]=useState(""),[name,setName]=useState(""),[date,setDate]=useState(new Date().toISOString().slice(0,10)),[cat,setCat]=useState(categoryId||"finance"),[folder,setFolder]=useState(folderId||""),[busy,setBusy]=useState(false),[status,setStatus]=useState(""),[appStart,setAppStart]=useState(""),[appEnd,setAppEnd]=useState(""),[agreementType,setAgreementType]=useState(""),[agreementParty,setAgreementParty]=useState("");
- useEffect(()=>{Promise.all([all("categories"),all("folders")]).then(([c,f])=>{setCats(c);setFolders(f); if(!categoryId){setCat(c[0]?.id||"");setFolder(f.find(x=>x.categoryId===c[0]?.id&&!x.parentFolderId)?.id||"")}})},[]);
- useEffect(()=>{if(categoryId)setFolder(folderId||folders.find(f=>f.categoryId===categoryId&&!f.parentFolderId)?.id||"")},[categoryId,folderId,folders]);
- const main=folders.filter(f=>f.categoryId===cat&&!f.parentFolderId), subs=folders.filter(f=>f.parentFolderId===folder);
- const submit=async e=>{e.preventDefault(); if(!file||!folder)return notify("Please select a file and folder.","error");
-    if(cat==="agreement"&&!documentOnly){
-      if(!appStart||!appEnd||!agreementType.trim()||!agreementParty.trim())return notify("Please fill in all agreement details.","error");
-      if(appEnd<appStart)return notify("Application end date must be after the start date.","error");
+/* ── Generic upload modal (supports 1..10 files step-by-step) ── */
+function UploadModal({categoryId,folderId,documentOnly=false,close,onDone,notify}) {
+  const today = new Date().toISOString().slice(0,10);
+  const [cats,setCats]=useState([]);
+  const [folders,setFolders]=useState([]);
+  const [defaultCat,setDefaultCat]=useState(categoryId||"finance");
+  const [defaultFolder,setDefaultFolder]=useState(folderId||"");
+  const [items,setItems]=useState([]);
+  const [stepIdx,setStepIdx]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [status,setStatus]=useState("");
+
+  useEffect(()=>{
+    Promise.all([all("categories"),all("folders")]).then(([c,f])=>{
+      setCats(c); setFolders(f);
+      if(!categoryId){
+        const dc=c[0]?.id||"finance";
+        const df=f.find(x=>x.categoryId===dc&&!x.parentFolderId)?.id||"";
+        setDefaultCat(dc); setDefaultFolder(df);
+        setItems(prev=>prev.map(it=>it.folder?it:{...it,cat:dc,folder:df}));
+      }
+    });
+  },[]);
+
+  useEffect(()=>{
+    if(categoryId){
+      const df=folderId||folders.find(f=>f.categoryId===categoryId&&!f.parentFolderId)?.id||"";
+      setDefaultFolder(df);
+      setItems(prev=>prev.map(it=>it.folder?it:{...it,cat:categoryId,folder:df}));
     }
-    const metadata={documentName:name||file.name,documentDate:date,categoryId:cat,folderId:folder,subfolderId:sub,tags:tags.split(",").map(x=>x.trim()).filter(Boolean)};
-    if(cat==="agreement"&&!documentOnly)Object.assign(metadata,{applicationStartDate:appStart,applicationEndDate:appEnd,agreementType:agreementType.trim(),partyToAgreement:agreementParty.trim()});
-    setBusy(true); try{await saveDocument({file,metadata,onStatus:setStatus}); notify("Document uploaded successfully."); onDone(); close()}catch(err){notify(err.message||"Upload failed.","error")}finally{setBusy(false)}};
- return createPortal(<div className="modal-backdrop"><div className="modal"><div className="modal-head"><div><b>Upload Document</b><span>Save a file to this browser workspace</span></div><button className="icon-btn" onClick={close}><X/></button></div><form onSubmit={submit} className="modal-body"><label className="dropzone">{file?<><CheckCircle2/><b>{file.name}</b><span>{fmtSize(file.size)} • click to replace</span></>:<><UploadCloud/><b>Drop a document here</b><span>or click to browse • PDF, Word, Excel, PowerPoint, Images &amp; more</span></>}<input type="file" onChange={e=>{const f=e.target.files[0];setFile(f);if(f&&!name)setName(f.name.replace(/\.[^.]+$/,""))}}/></label>
- <div className="form-grid"><label>Document Name<input value={name} onChange={e=>setName(e.target.value)} required/></label><label>Document Date<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!folderId&&<><label>Category<select value={cat} onChange={e=>{setCat(e.target.value);setFolder("")}}>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Main Folder<select value={folder} onChange={e=>{setFolder(e.target.value);setSub("")}} required><option value="">Select folder</option>{main.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label><label>Subfolder (optional)<select value={sub} onChange={e=>setSub(e.target.value)}><option value="">No subfolder</option>{subs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label></>}<label>Tags<input value={tags} onChange={e=>setTags(e.target.value)} placeholder="Board, Compliance, 2026"/></label>
- {cat==="agreement"&&!documentOnly&&<>
-   <label>Application Start Date<input type="date" value={appStart} onChange={e=>setAppStart(e.target.value)} required/></label>
-   <label>Application End Date<input type="date" value={appEnd} onChange={e=>setAppEnd(e.target.value)} required/></label>
-   <label>Type of Agreement<input value={agreementType} onChange={e=>setAgreementType(e.target.value)} placeholder="e.g. Service, NDA, Lease" required/></label>
-   <label>Party to the Agreement<input value={agreementParty} onChange={e=>setAgreementParty(e.target.value)} placeholder="e.g. Vendor / Partner name" required/></label>
- </>}
- </div>
- {busy&&<UploadProgress status={status} fileName={file?.name}/>}<div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button><button className="primary" disabled={busy||!file}>{busy?<><RefreshCw className="spin"/> Uploading…</>:"Upload & Process"}</button></div></form></div></div>, document.body) }
+  },[categoryId,folderId,folders]);
+
+  const onFilesPick = e => {
+    const picked = Array.from(e.target.files || []);
+    if (!picked.length) return;
+    let list = picked;
+    if (picked.length > 10) {
+      notify("You can upload up to 10 documents at a time. Only the first 10 were selected.", "error");
+      list = picked.slice(0, 10);
+    }
+    setItems(list.map(f => ({
+      file: f,
+      name: f.name.replace(/\.[^.]+$/, ""),
+      date: today,
+      cat: categoryId || defaultCat,
+      folder: folderId || defaultFolder,
+      sub: "",
+      tags: "",
+      appStart: "",
+      appEnd: "",
+      agreementType: "",
+      agreementParty: "",
+    })));
+    setStepIdx(0);
+  };
+
+  const curr = items[stepIdx] || {
+    file: null, name: "", date: today, cat: defaultCat, folder: defaultFolder,
+    sub: "", tags: "", appStart: "", appEnd: "", agreementType: "", agreementParty: ""
+  };
+  const patchCurr = patch => setItems(prev => prev.map((it, i) => i === stepIdx ? { ...it, ...patch } : it));
+
+  const main = folders.filter(f => f.categoryId === curr.cat && !f.parentFolderId);
+  const subs = folders.filter(f => f.parentFolderId === curr.folder);
+
+  const validateItem = it => {
+    if (!it?.file || !it.folder) { notify("Please select a file and folder.", "error"); return false; }
+    if (!it.name.trim()) { notify("Please enter a document name.", "error"); return false; }
+    if (it.cat === "agreement" && !documentOnly) {
+      if (!it.appStart || !it.appEnd || !it.agreementType.trim() || !it.agreementParty.trim()) {
+        notify("Please fill in all agreement details.", "error");
+        return false;
+      }
+      if (it.appEnd < it.appStart) {
+        notify("Application end date must be after the start date.", "error");
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const goNext = () => {
+    if (!validateItem(curr)) return;
+    setStepIdx(i => Math.min(items.length - 1, i + 1));
+  };
+
+  const submit = async e => {
+    e.preventDefault();
+    if (!items.length) return notify("Please select at least one file.", "error");
+    if (!validateItem(curr)) return;
+    for (let i = 0; i < items.length; i++) {
+      if (!validateItem(items[i])) { setStepIdx(i); return; }
+    }
+    setBusy(true);
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const prefix = items.length > 1 ? `[${i + 1}/${items.length}] ` : "";
+        const metadata = {
+          documentName: it.name.trim() || it.file.name,
+          documentDate: it.date,
+          categoryId: it.cat,
+          folderId: it.folder,
+          subfolderId: it.sub,
+          tags: it.tags.split(",").map(x => x.trim()).filter(Boolean),
+        };
+        if (it.cat === "agreement" && !documentOnly) {
+          Object.assign(metadata, {
+            applicationStartDate: it.appStart,
+            applicationEndDate: it.appEnd,
+            agreementType: it.agreementType.trim(),
+            partyToAgreement: it.agreementParty.trim(),
+          });
+        }
+        await saveDocument({ file: it.file, metadata, onStatus: s => setStatus(prefix + s) });
+      }
+      notify(`${items.length} document${items.length === 1 ? "" : "s"} uploaded successfully.`);
+      onDone();
+      close();
+    } catch (err) {
+      notify(err.message || "Upload failed.", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isMulti = items.length > 1;
+  const isLast = !isMulti || stepIdx === items.length - 1;
+
+  return createPortal(
+    <div className="modal-backdrop">
+      <div className="modal">
+        <div className="modal-head">
+          <div>
+            <b>Upload Document{isMulti ? `s (${items.length} selected)` : ""}</b>
+            <span>Max 10 documents at a time • Saved to workspace &amp; Supabase</span>
+          </div>
+          <button type="button" className="icon-btn" disabled={busy} onClick={close}><X/></button>
+        </div>
+        <form onSubmit={submit} className="modal-body">
+          <label className="dropzone">
+            {items.length > 0 ? (
+              <>
+                <CheckCircle2/>
+                <b>{isMulti ? `${items.length} files selected` : curr.file.name}</b>
+                <span>{isMulti ? `Editing ${stepIdx + 1} of ${items.length}: ${curr.file.name} (${fmtSize(curr.file.size)})` : `${fmtSize(curr.file.size)} • click to replace`}</span>
+              </>
+            ) : (
+              <>
+                <UploadCloud/>
+                <b>Drop documents here (up to 10 files)</b>
+                <span>or click to browse • PDF, Word, Excel, PowerPoint, Images &amp; more</span>
+              </>
+            )}
+            <input type="file" multiple onChange={onFilesPick}/>
+          </label>
+
+          {isMulti && (
+            <div className="upload-step-bar">
+              <span className="upload-step-pill">Document {stepIdx + 1} of {items.length}</span>
+              <span className="upload-step-file" title={curr.file?.name}>{curr.file?.name}</span>
+              <div className="upload-step-dots">
+                {items.map((_, i) => (
+                  <button key={i} type="button" className={"step-dot " + (i === stepIdx ? "active" : "")} onClick={() => setStepIdx(i)} title={`Document ${i + 1}`}/>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="form-grid">
+            <label>Document Name<input value={curr.name} onChange={e=>patchCurr({name:e.target.value})} required/></label>
+            <label>Document Date<input type="date" value={curr.date} onChange={e=>patchCurr({date:e.target.value})} required/></label>
+            {!folderId&&<>
+              <label>Category<select value={curr.cat} onChange={e=>patchCurr({cat:e.target.value,folder:"",sub:""})}>{cats.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+              <label>Main Folder<select value={curr.folder} onChange={e=>patchCurr({folder:e.target.value,sub:""})} required><option value="">Select folder</option>{main.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
+              <label>Subfolder (optional)<select value={curr.sub} onChange={e=>patchCurr({sub:e.target.value})}><option value="">No subfolder</option>{subs.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
+            </>}
+            <label>Tags<input value={curr.tags} onChange={e=>patchCurr({tags:e.target.value})} placeholder="Board, Compliance, 2026"/></label>
+            {curr.cat==="agreement"&&!documentOnly&&<>
+              <label>Application Start Date<input type="date" value={curr.appStart} onChange={e=>patchCurr({appStart:e.target.value})} required/></label>
+              <label>Application End Date<input type="date" value={curr.appEnd} onChange={e=>patchCurr({appEnd:e.target.value})} required/></label>
+              <label>Type of Agreement<input value={curr.agreementType} onChange={e=>patchCurr({agreementType:e.target.value})} placeholder="e.g. Service, NDA, Lease" required/></label>
+              <label>Party to the Agreement<input value={curr.agreementParty} onChange={e=>patchCurr({agreementParty:e.target.value})} placeholder="e.g. Vendor / Partner name" required/></label>
+            </>}
+          </div>
+
+          {busy&&<UploadProgress status={status} fileName={curr.file?.name}/>}
+          <div className="modal-actions">
+            <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
+            {isMulti && stepIdx > 0 && (
+              <button type="button" className="secondary" disabled={busy} onClick={()=>setStepIdx(i=>Math.max(0,i-1))}><ChevronLeft/> Previous</button>
+            )}
+            {!isLast ? (
+              <button type="button" className="primary" disabled={busy || !items.length} onClick={goNext}>Next <ChevronRight/></button>
+            ) : (
+              <button type="submit" className="primary" disabled={busy || !items.length}>{busy?<><RefreshCw className="spin"/> Uploading…</>:(isMulti?`Upload All (${items.length})`:"Upload & Process")}</button>
+            )}
+          </div>
+        </form>
+      </div>
+    </div>,
+    document.body
+  );
+}
 
 function CreateFolder({categoryId,onDone,notify}) {const [open,setOpen]=useState(false); return <>{<button className="secondary" onClick={()=>setOpen(true)}><FolderPlus/> Create Folder</button>}{open&&<FolderModal categoryId={categoryId} close={()=>setOpen(false)} onDone={onDone} notify={notify}/>}</>}
 function CreateSubfolder({parentId,categoryId,onDone,notify}) {const [open,setOpen]=useState(false); return <>{<button className="secondary" onClick={()=>setOpen(true)}><Plus/> Create Subfolder</button>}{open&&<FolderModal categoryId={categoryId} parentId={parentId} close={()=>setOpen(false)} onDone={onDone} notify={notify}/>}</>}
@@ -1507,15 +1888,33 @@ function AdminPanel({cats=[],notify}) {
   const [editUser, setEditUser] = useState(null);
   const sectionList = cats.length ? cats.map(c=>({id:c.id,label:c.name})) : ALL_SECTIONS;
 
-  const refresh = () => setUsers(getUsers().filter(u=>u.role==="employee"));
+  const refresh = async () => {
+    if (isSupabaseConfigured) {
+      try {
+        const remote = await listEmployeeProfiles();
+        setUsers(remote);
+        return;
+      } catch (e) {
+        console.warn("Could not load Supabase profiles:", e.message);
+      }
+    }
+    setUsers(getUsers().filter(u=>u.role==="employee"));
+  };
+
+  useEffect(() => { refresh(); }, []);
 
   const deleteUser = async (id) => {
     const ok = await askConfirm({ title:"Delete Account", message:"Are you sure you want to delete this account?", confirmText:"Delete", danger:true });
     if(!ok) return;
-    const all = getUsers().filter(u=>u.id!==id);
-    saveUsers(all);
-    refresh();
-    notify("Account deleted.");
+    try {
+      if (isSupabaseConfigured) await deleteEmployeeAccount(id);
+      const all = getUsers().filter(u=>u.id!==id);
+      saveUsers(all);
+      await refresh();
+      notify("Account deleted.");
+    } catch (err) {
+      notify(err?.message || "Could not delete account.","error");
+    }
   };
 
   return <>
@@ -1553,14 +1952,26 @@ function AdminPanel({cats=[],notify}) {
       const all = getUsers();
       const idx = all.findIndex(x=>x.id===u.id);
       if(idx>=0){ all[idx]=u; saveUsers(all); refresh(); }
-    }} onSave={(u)=>{
-      const all = getUsers();
-      const idx = all.findIndex(x=>x.id===u.id);
-      if(idx>=0) all[idx]=u; else all.push(u);
-      saveUsers(all);
-      refresh();
-      setShowModal(false);
-      notify(editUser?"Account updated.":"Account created.");
+    }} onSave={async (u)=>{
+      try {
+        if (isSupabaseConfigured) {
+          if (editUser) {
+            await updateEmployeeAccount(u);
+          } else {
+            const created = await createEmployeeAccount(u);
+            u = { ...u, id: created.id };
+          }
+        }
+        const all = getUsers();
+        const idx = all.findIndex(x=>x.id===u.id);
+        if(idx>=0) all[idx]=u; else all.push(u);
+        saveUsers(all);
+        await refresh();
+        setShowModal(false);
+        notify(editUser?"Account updated.":"Account created.");
+      } catch (err) {
+        notify(err?.message || "Could not save account.","error");
+      }
     }}/>}
   </>;
 }
