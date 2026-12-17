@@ -1130,3 +1130,17 @@ a.primary,a.secondary{text-decoration:none}
   .slides-stage-wrap{padding:12px}
   .slide-canvas{padding:20px;min-height:260px}
 }
+
+/* Forgot / reset password */
+.login-form-inner{display:flex;flex-direction:column;gap:16px}
+.auth-heading{font-size:16px;font-weight:700;color:#171717}
+.auth-subtitle{margin:-8px 0 0;font-size:11px;color:#7c8799;line-height:1.5}
+.login-links{display:flex;justify-content:center;margin-top:-4px}
+.login-link{color:#e63847;font-size:11px;font-weight:600;text-decoration:none;cursor:pointer}
+.login-link:hover{text-decoration:underline}
+.login-success{display:flex;gap:10px;align-items:flex-start;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:12px;font-size:12px;color:#166534}
+.login-success svg{width:18px;flex:none;margin-top:1px}
+.login-success p{margin:4px 0 0;line-height:1.5;color:#3f6212}
+:root[data-theme="dark"] .auth-heading{color:#f2f4f7}
+:root[data-theme="dark"] .login-success{background:#052e16;border-color:#14532d;color:#bbf7d0}
+:root[data-theme="dark"] .login-success p{color:#86efac}

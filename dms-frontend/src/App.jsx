@@ -1,6 +1,6 @@
 import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { Routes, Route, NavLink, useNavigate, useLocation, useParams } from "react-router-dom";
+import { Routes, Route, NavLink, Link, useNavigate, useLocation, useParams } from "react-router-dom";
 import {
   LayoutDashboard, Search, Wallet, Building2, FileText, Folder, Settings as SettingsIcon,
   Upload, Plus, Menu, X, Download, Eye, Pencil, Move, Trash2, FolderPlus, ChevronRight,
@@ -15,6 +15,14 @@ import { exportBackup, importBackup } from "./services/backup";
 import { checkAgreementExpiry } from "./services/agreementReminder";
 import { logAccess, getAccessLog, ACTIONS, ACTION_META } from "./services/auditService";
 import { searchDocuments, tokenize } from "./utils/search";
+import {
+  isSupabaseConfigured,
+  signIn as supabaseSignIn,
+  restoreSession,
+  signOut as supabaseSignOut,
+  sendPasswordResetLink,
+  updatePassword,
+} from "./services/auth";
 import {
   CustomPdfViewer, ExcelSheetViewer, DocxPaperViewer,
   ImageViewer, TextPaperViewer, PptxSlideViewer, MediaViewer, UnsupportedViewer
@@ -155,21 +163,32 @@ function LoginPage({onLogin}) {
   const [error,setError]=useState("");
   const [busy,setBusy]=useState(false);
 
-  const submit=e=>{
+  const submit=async e=>{
     e.preventDefault();
     setBusy(true);
     setError("");
-    setTimeout(()=>{
-      const users = getUsers();
-      const user = users.find(u=>u.email===email.trim().toLowerCase()&&u.password===password);
-      if(user){
-        localStorage.setItem(AUTH_KEY, JSON.stringify({id:user.id, email:user.email, role:user.role, permissions:user.permissions, initials:user.initials, name:user.name}));
+    try {
+      if (isSupabaseConfigured) {
+        const user = await supabaseSignIn(email, password);
+        localStorage.setItem(AUTH_KEY, JSON.stringify(user));
         onLogin(user);
       } else {
-        setError("Invalid email or password. Please try again.");
+        // Local demo fallback (no backend configured)
+        await new Promise(r => setTimeout(r, 400));
+        const users = getUsers();
+        const user = users.find(u=>u.email===email.trim().toLowerCase()&&u.password===password);
+        if(user){
+          localStorage.setItem(AUTH_KEY, JSON.stringify({id:user.id, email:user.email, role:user.role, permissions:user.permissions, initials:user.initials, name:user.name}));
+          onLogin(user);
+        } else {
+          setError("Invalid email or password. Please try again.");
+        }
       }
+    } catch (err) {
+      setError(err?.message || "Could not sign in. Please try again.");
+    } finally {
       setBusy(false);
-    },400);
+    }
   };
 
   return (
@@ -206,12 +225,143 @@ function LoginPage({onLogin}) {
           <button className="primary login-btn" disabled={busy}>
             {busy?"Signing in…":"Sign In"}
           </button>
+          <div className="login-links">
+            <Link to="/forgot-password" className="login-link">Forgot password?</Link>
+          </div>
         </form>
         <div className="login-footer">
-          <HardDrive/> Local-first • No server • Browser only
+          <HardDrive/> {isSupabaseConfigured ? "Secure sign-in via Supabase" : "Local-first • No server • Browser only"}
         </div>
       </div>
     </div>
+  );
+}
+
+function AuthShell({ title, subtitle, children, footer }) {
+  return (
+    <div className="login-page">
+      <div className="login-card">
+        <div className="login-brand">
+          <div className="login-logo"><Database/></div>
+          <h1>Enterprise DMS</h1>
+          <p>Document Management System</p>
+        </div>
+        <div className="login-form">
+          <div className="auth-heading">{title}</div>
+          {subtitle && <p className="auth-subtitle">{subtitle}</p>}
+          {children}
+        </div>
+        <div className="login-footer">{footer}</div>
+      </div>
+    </div>
+  );
+}
+
+function ForgotPasswordPage() {
+  const [email,setEmail]=useState("");
+  const [error,setError]=useState("");
+  const [sent,setSent]=useState(false);
+  const [busy,setBusy]=useState(false);
+
+  const submit=async e=>{
+    e.preventDefault();
+    setBusy(true); setError("");
+    try {
+      if (!isSupabaseConfigured)
+        throw new Error("Password reset is not configured. Ask your administrator to enable Supabase Auth.");
+      await sendPasswordResetLink(email, `${window.location.origin}/reset-password`);
+      setSent(true);
+    } catch (err) {
+      setError(err?.message || "Could not send the reset link.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell
+      title="Reset your password"
+      subtitle="Enter your account email and we'll send you a password reset link."
+      footer={<><Link to="/login" className="login-link">Back to sign in</Link></>}
+    >
+      {sent ? (
+        <div className="login-success">
+          <CheckCircle2/>
+          <div>
+            <b>Check your inbox</b>
+            <p>If an account exists for <strong>{email}</strong>, a reset link is on its way. The link expires shortly — request a new one if needed.</p>
+          </div>
+        </div>
+      ) : (
+        <form className="login-form-inner" onSubmit={submit}>
+          <label className="login-label">
+            <Mail/> Email Address
+            <input type="email" value={email} onChange={e=>setEmail(e.target.value)}
+              placeholder="you@ramaiahcapital.com" required autoFocus />
+          </label>
+          {error && <div className="login-error"><AlertCircle/>{error}</div>}
+          <button className="primary login-btn" disabled={busy}>
+            {busy ? "Sending…" : "Send reset link"}
+          </button>
+        </form>
+      )}
+    </AuthShell>
+  );
+}
+
+function ResetPasswordPage({ onDone }) {
+  const [password,setPassword]=useState("");
+  const [confirm,setConfirm]=useState("");
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [done,setDone]=useState(false);
+
+  const submit=async e=>{
+    e.preventDefault();
+    if (password !== confirm) { setError("Passwords do not match."); return; }
+    if (password.length < 6) { setError("Use at least 6 characters."); return; }
+    setBusy(true); setError("");
+    try {
+      await updatePassword(password);
+      setDone(true);
+      setTimeout(()=>onDone(), 1800);
+    } catch (err) {
+      setError(err?.message || "Could not update the password. The link may have expired — request a new one.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell
+      title="Choose a new password"
+      subtitle="Set a new password for your DMS account."
+      footer={<><Link to="/login" className="login-link">Back to sign in</Link></>}
+    >
+      {done ? (
+        <div className="login-success">
+          <CheckCircle2/>
+          <div><b>Password updated</b><p>Redirecting you to the dashboard…</p></div>
+        </div>
+      ) : (
+        <form className="login-form-inner" onSubmit={submit}>
+          <label className="login-label">
+            <Lock/> New Password
+            <input type="password" value={password} onChange={e=>setPassword(e.target.value)}
+              placeholder="At least 6 characters" required autoFocus />
+          </label>
+          <label className="login-label">
+            <Lock/> Confirm Password
+            <input type="password" value={confirm} onChange={e=>setConfirm(e.target.value)}
+              placeholder="Re-enter new password" required />
+          </label>
+          {error && <div className="login-error"><AlertCircle/>{error}</div>}
+          <button className="primary login-btn" disabled={busy}>
+            {busy ? "Updating…" : "Update password"}
+          </button>
+        </form>
+      )}
+    </AuthShell>
   );
 }
 
@@ -242,6 +392,8 @@ function App() {
   const isAdmin = currentUser?.role==="admin" || isSuperAdmin;
   const perm = { ...(currentUser?.permissions || {}), isAdmin, userId: currentUser?.id };
   const navigate = useNavigate();
+  const location = useLocation();
+  const authPage = location.pathname === "/forgot-password" || location.pathname === "/reset-password";
 
   const accessibleDocs = useMemo(() => {
     if (isAdmin) return docs;
@@ -270,6 +422,19 @@ function App() {
     return ()=>document.removeEventListener("contextmenu", handleContextMenu);
   },[loggedIn, navigate]);
 
+  // Restore a Supabase Auth session (including one created by a reset link)
+  useEffect(()=>{
+    if (currentUser || !isSupabaseConfigured) return;
+    let active = true;
+    restoreSession().then(u => {
+      if (active && u) {
+        localStorage.setItem(AUTH_KEY, JSON.stringify(u));
+        setCurrentUser(u);
+      }
+    }).catch(()=>{});
+    return ()=>{ active = false; };
+  },[currentUser]);
+
   const reminderChecked = React.useRef(false);
   const reload=()=>setRefresh(x=>x+1);
   useEffect(()=>{ if(loggedIn) initialize().then(reload) },[loggedIn]);
@@ -291,6 +456,7 @@ function App() {
   const logout=async()=>{
     const ok = await askConfirm({ title:"Log Out", message:"Are you sure you want to log out?", confirmText:"Log Out", cancelText:"Stay Signed In", danger:true });
     if(!ok) return;
+    if (isSupabaseConfigured) { try { await supabaseSignOut(); } catch {} }
     localStorage.removeItem(AUTH_KEY);
     setCurrentUser(null);
     window.history.replaceState(null, "", "/login");
@@ -299,7 +465,7 @@ function App() {
   };
 
   useEffect(()=>{
-    if(loggedIn) return;
+    if(loggedIn || authPage) return;
     if(window.location.pathname!=="/login"){
       window.history.replaceState(null, "", "/login");
       navigate("/login", { replace: true });
@@ -311,9 +477,26 @@ function App() {
     };
     window.addEventListener("popstate", blockBack);
     return ()=>window.removeEventListener("popstate", blockBack);
-  },[loggedIn, navigate]);
+  },[loggedIn, navigate, authPage]);
 
-  if(!loggedIn) return <LoginPage onLogin={u=>{ localStorage.setItem(AUTH_KEY,JSON.stringify({id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name})); setCurrentUser({id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name}); navigate("/", { replace: true }); }}/>;
+  if(!loggedIn) {
+    if (location.pathname === "/forgot-password") return <ForgotPasswordPage/>;
+    if (location.pathname === "/reset-password") return (
+      <ResetPasswordPage onDone={async ()=>{
+        try {
+          const u = await restoreSession();
+          if (u) { localStorage.setItem(AUTH_KEY, JSON.stringify(u)); setCurrentUser(u); }
+        } catch {}
+        navigate("/", { replace: true });
+      }}/>
+    );
+    return <LoginPage onLogin={u=>{
+      const profile = {id:u.id,email:u.email,role:u.role,permissions:u.permissions,initials:u.initials,name:u.name};
+      localStorage.setItem(AUTH_KEY, JSON.stringify(profile));
+      setCurrentUser(profile);
+      navigate("/", { replace: true });
+    }}/>;
+  }
 
   const toggleSidebar = () => {
     if (window.innerWidth <= 800) setMobile(v => !v);

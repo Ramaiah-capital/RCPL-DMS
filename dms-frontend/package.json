@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@emailjs/browser": "^5.0.3",
+    "@supabase/supabase-js": "^2.120.1",
     "docx-preview": "^0.3.6",
     "file-saver": "^2.0.5",
     "idb": "^8.0.0",
